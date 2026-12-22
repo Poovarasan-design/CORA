@@ -1,0 +1,22 @@
+# Environment
+.env
+.env.*
+!.env.example
+required_api.txt
+
+# Python
+backend/venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

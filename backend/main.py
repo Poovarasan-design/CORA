@@ -1,0 +1,501 @@
+"""FastAPI entry point for CORA's zero-hallucination resume architect backend."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from loguru import logger
+from pydantic import BaseModel, Field
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+_BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(_BACKEND_DIR / ".env")
+
+# Ensure `backend/` imports resolve cleanly whether invoked as `uvicorn main:app`
+# from `backend/` or `uvicorn backend.main:app` from the repository root.
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+from graph.state import (  # noqa: E402
+    CoraAction,
+    ResumeSection,
+    ResumeTemplate,
+    trim_messages,
+)
+from graph.workflow import build_cora_graph  # noqa: E402
+from services.auth import get_optional_user  # noqa: E402
+from services.cache import get_cached_json, set_cached_json  # noqa: E402
+from services.job_researcher import (  # noqa: E402
+    JobResearchError,
+    build_jobs_cache_key,
+    has_job_research_context,
+    research_jobs,
+)
+from services.llm import LLMServiceError  # noqa: E402
+from services.pdf_exporter import (  # noqa: E402
+    generate_ats_pdf,
+    has_exportable_content,
+    sanitize_pdf_filename,
+)
+from services.pdf_parser import (  # noqa: E402
+    MAX_PDF_BYTES,
+    PDFParseError,
+    extract_resume_from_image,
+    is_allowed_image_upload,
+    parse_resume_pdf,
+)
+
+# Ensure UTF-8 output on Windows consoles/pipes so serialized loguru JSON never raises cp1252 errors
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+logger.remove()
+logger.add(
+    sys.stdout,
+    level="INFO",
+    serialize=True,
+    backtrace=False,
+    diagnose=False,
+)
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://localhost:5173"]
+
+
+class ChatTurnMessage(BaseModel):
+    """Single message turn submitted from the frontend chat panel."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=8000)
+
+
+class ChatRequest(BaseModel):
+    """Payload accepted by POST /api/v1/chat."""
+
+    messages: list[ChatTurnMessage] = Field(..., min_length=1)
+    resume_json: dict[str, Any] = Field(default_factory=dict)
+    verified_facts: list[str] = Field(default_factory=list)
+    target_location: str | None = Field(default=None, max_length=120)
+    template: ResumeTemplate = "classic"
+
+
+class JobOpportunity(BaseModel):
+    """Single matched job opportunity returned by job research."""
+
+    title: str
+    company: str
+    location: str
+    match_score: int
+    matching_skills: list[str]
+    missing_skills: list[str]
+    reason: str
+    apply_url: str
+
+
+class ChatResponse(BaseModel):
+    """Structured response returned by POST /api/v1/chat."""
+
+    reply: str
+    resume_json: dict[str, Any]
+    verified_facts: list[str]
+    updated_section: ResumeSection | None
+    action_taken: CoraAction
+    jobs: list[JobOpportunity] = Field(default_factory=list)
+    target_location: str | None = None
+    template: ResumeTemplate | None = None
+
+
+class ParsePdfResponse(BaseModel):
+    """Structured response returned by POST /api/v1/parse-pdf."""
+
+    resume_json: dict[str, Any]
+    verified_facts: list[str]
+    filename: str
+    summary_message: str
+
+
+class ExportPdfRequest(BaseModel):
+    """Payload accepted by POST /api/v1/export-pdf."""
+
+    resume_json: dict[str, Any] = Field(default_factory=dict)
+    filename: str | None = None
+    template: ResumeTemplate = "classic"
+
+
+class ResearchJobsRequest(BaseModel):
+    """Payload accepted by POST /api/v1/research-jobs."""
+
+    resume_json: dict[str, Any] = Field(default_factory=dict)
+    location: str | None = Field(default="India / Remote", max_length=120)
+
+
+class ResearchJobsResponse(BaseModel):
+    """Structured response returned by POST /api/v1/research-jobs."""
+
+    jobs: list[JobOpportunity]
+    cached: bool = False
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Compile the LangGraph workflow once at startup."""
+    logger.info("CORA backend starting up", app="CORA", version="0.1.0")
+    app.state.cora_graph = build_cora_graph()
+    logger.info("CORA LangGraph workflow compiled")
+    yield
+    logger.info("CORA backend shutting down", app="CORA")
+
+
+limiter = Limiter(key_func=get_remote_address)
+
+app = FastAPI(
+    title="CORA API",
+    description="Context-Oriented Resume Architect — Zero-Hallucination Backend",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health", tags=["Health"])
+async def health_check() -> dict[str, str]:
+    """Return service health status for readiness and uptime checks."""
+    return {"status": "ok"}
+
+
+@app.post("/api/v1/chat", response_model=ChatResponse, tags=["Chat"])
+@limiter.limit("20/minute")
+async def chat_endpoint(
+    payload: ChatRequest,
+    request: Request,
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> ChatResponse:
+    """Route and synthesize a single CORA conversational turn."""
+    cora_graph = getattr(request.app.state, "cora_graph", None)
+    if cora_graph is None:
+        raise HTTPException(
+            status_code=503,
+            detail="CORA workflow is still initializing. Please try again.",
+        )
+
+    trimmed = trim_messages(
+        [msg.model_dump() for msg in payload.messages],
+        limit=10,
+    )
+    if not trimmed:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one non-empty message is required.",
+        )
+
+    try:
+        result = await cora_graph.ainvoke(
+            {
+                "messages": trimmed,
+                "resume_json": payload.resume_json,
+                "verified_facts": payload.verified_facts,
+                "updated_section": None,
+                "next_action": "chat",
+                "reply": "",
+                "jobs": [],
+                "pending_action": None,
+                "target_location": (payload.target_location or "").strip() or None,
+                "target_role": None,
+                "should_chain_jobs": False,
+                "template": payload.template,
+                "template_changed": False,
+            }
+        )
+    except Exception as exc:
+        logger.error(
+            "Chat workflow execution failed",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to process chat request right now.",
+        ) from exc
+
+    raw_jobs = result.get("jobs") or []
+    validated_jobs: list[JobOpportunity] = []
+    if isinstance(raw_jobs, list):
+        for job in raw_jobs:
+            if not isinstance(job, dict):
+                continue
+            try:
+                validated_jobs.append(JobOpportunity(**job))
+            except Exception:
+                continue
+
+    return ChatResponse(
+        reply=str(result.get("reply") or ""),
+        resume_json=dict(result.get("resume_json") or payload.resume_json),
+        verified_facts=list(
+            result.get("verified_facts") or payload.verified_facts
+        ),
+        updated_section=result.get("updated_section"),
+        action_taken=result.get("next_action", "chat"),
+        jobs=validated_jobs,
+        target_location=(
+            str(result.get("target_location")).strip() or None
+            if result.get("target_location") is not None
+            else None
+        ),
+        template=(
+            result.get("template")
+            if result.get("template_changed")
+            or result.get("next_action") == "change_template"
+            else None
+        ),
+    )
+
+
+@app.post("/api/v1/parse-pdf", response_model=ParsePdfResponse, tags=["PDF"])
+@limiter.limit("10/minute")
+async def parse_pdf_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> ParsePdfResponse:
+    """Extract ResumeDocument JSON from an uploaded PDF or image (PNG, JPG, JPEG, WebP)."""
+    filename = file.filename or "resume.pdf"
+    try:
+        file_bytes = await file.read(MAX_PDF_BYTES + 1)
+        if len(file_bytes) > MAX_PDF_BYTES:
+            raise PDFParseError(
+                "Uploaded file exceeds the 5 MB size limit.",
+                status_code=413,
+            )
+
+        is_pdf = filename.lower().endswith(".pdf") or (
+            (file.content_type or "").split(";")[0].strip().lower()
+            == "application/pdf"
+        )
+        if is_pdf:
+            parsed = await parse_resume_pdf(
+                file_bytes=file_bytes,
+                filename=filename,
+                content_type=file.content_type,
+            )
+        elif is_allowed_image_upload(filename, file.content_type):
+            parsed = await extract_resume_from_image(
+                file_bytes=file_bytes,
+                filename=filename,
+                content_type=file.content_type,
+            )
+        else:
+            raise PDFParseError(
+                "Unsupported file type. Please upload a PDF, PNG, JPG, JPEG, or WebP resume.",
+                status_code=400,
+            )
+        return ParsePdfResponse(**parsed)
+    except PDFParseError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except LLMServiceError as exc:
+        logger.warning(
+            "Resume LLM parsing failed",
+            filename=filename,
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The resume parser is temporarily unavailable. Please try again in a moment.",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Unexpected error parsing uploaded resume",
+            filename=filename,
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to parse this file right now.",
+        ) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/api/v1/export-pdf", tags=["PDF"])
+@limiter.limit("15/minute")
+async def export_pdf_endpoint(
+    payload: ExportPdfRequest,
+    request: Request,
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> StreamingResponse:
+    """Generate and stream an ATS-safe single-column A4 PDF from resume_json."""
+    if not has_exportable_content(payload.resume_json):
+        raise HTTPException(
+            status_code=400,
+            detail="Add at least one verified section before exporting to PDF.",
+        )
+
+    try:
+        raw_template = payload.template or str(
+            payload.resume_json.get("template") or "classic"
+        )
+        pdf_bytes = generate_ats_pdf(payload.resume_json, template=raw_template)
+    except Exception as exc:
+        logger.error(
+            "ATS PDF generation failed",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate PDF right now.",
+        ) from exc
+
+    clean_filename = sanitize_pdf_filename(
+        payload.filename,
+        str(payload.resume_json.get("candidateName") or ""),
+    )
+    return StreamingResponse(
+        iter([pdf_bytes]),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{clean_filename}"',
+        },
+    )
+
+
+@app.post("/api/v1/research-jobs", response_model=ResearchJobsResponse, tags=["Jobs"])
+@limiter.limit("10/minute")
+async def research_jobs_endpoint(
+    payload: ResearchJobsRequest,
+    request: Request,
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> ResearchJobsResponse:
+    """Return 5-6 matched job opportunities derived from the user's resume_json."""
+    if not has_job_research_context(payload.resume_json):
+        raise HTTPException(
+            status_code=400,
+            detail="Add your target role, skills, or a project in chat (or upload a PDF) before searching for jobs.",
+        )
+
+    cache_key = build_jobs_cache_key(payload.resume_json, payload.location)
+    key_prefix = cache_key[:22]
+    headline = str(payload.resume_json.get("headline") or "")
+    cached_jobs = await asyncio.to_thread(get_cached_json, cache_key)
+    if isinstance(cached_jobs, list) and cached_jobs:
+        try:
+            validated = [JobOpportunity(**job) for job in cached_jobs]
+            logger.info(
+                f"[CACHE] research-jobs HIT key={key_prefix} location={payload.location!r} headline={headline!r}"
+            )
+            return ResearchJobsResponse(
+                jobs=validated,
+                cached=True,
+            )
+        except Exception:
+            logger.warning(
+                f"[CACHE] research-jobs cached entry failed validation; recomputing key={key_prefix}"
+            )
+    else:
+        logger.info(
+            f"[CACHE] research-jobs MISS key={key_prefix} location={payload.location!r} headline={headline!r}"
+        )
+
+    try:
+        jobs = await research_jobs(
+            payload.resume_json,
+            location=payload.location,
+        )
+        await asyncio.to_thread(set_cached_json, cache_key, jobs, 3600)
+        return ResearchJobsResponse(
+            jobs=[JobOpportunity(**job) for job in jobs],
+            cached=False,
+        )
+    except JobResearchError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(
+            "Unexpected error researching jobs",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to match jobs right now.",
+        ) from exc
+
+
+@app.get("/api/v1/locations", tags=["Jobs"])
+@limiter.limit("30/minute")
+async def locations_autocomplete_endpoint(
+    request: Request,
+    q: str = Query(default="", max_length=120),
+) -> dict[str, list[str]]:
+    """Return live worldwide location suggestions via Photon OpenStreetMap API."""
+    query = q.strip()
+    if len(query) < 2:
+        return {"suggestions": []}
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=5.0,
+            headers={"User-Agent": "CORA-Resume-Architect/1.0"},
+        ) as client:
+            response = await client.get(
+                "https://photon.komoot.io/api/",
+                params={"q": query, "limit": 6, "lang": "en"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:
+        logger.warning(
+            "Location autocomplete lookup failed",
+            query=query,
+            error_type=type(exc).__name__,
+        )
+        return {"suggestions": []}
+
+    features = payload.get("features") if isinstance(payload, dict) else None
+    if not isinstance(features, list):
+        return {"suggestions": []}
+
+    suggestions: list[str] = []
+    seen_labels: set[str] = set()
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        props = feature.get("properties")
+        if not isinstance(props, dict):
+            continue
+        parts: list[str] = []
+        for field in ("name", "state", "country"):
+            raw_val = props.get(field)
+            text = str(raw_val).strip() if raw_val else ""
+            if text and text.lower() not in {p.lower() for p in parts}:
+                parts.append(text)
+        if not parts:
+            continue
+        label = ", ".join(parts)
+        lower_label = label.lower()
+        if lower_label not in seen_labels:
+            seen_labels.add(lower_label)
+            suggestions.append(label)
+
+    return {"suggestions": suggestions}

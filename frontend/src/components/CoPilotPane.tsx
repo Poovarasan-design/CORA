@@ -1,0 +1,913 @@
+import {
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type RefObject,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
+import {
+  ArrowUp,
+  Check,
+  ClipboardPaste,
+  Copy,
+  FileText,
+  FileUp,
+  Image,
+  Layers,
+  Menu,
+  Pencil,
+  Plus,
+  X,
+} from 'lucide-react'
+import type { ChatMessage } from '../types/cora'
+import { CoraLogo } from './CoraLogo'
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+type DraftingMode = 'upload' | 'jobs' | 'chat'
+
+const STATUS_STEPS: Record<DraftingMode, readonly string[]> = {
+  upload: [
+    'Reading your document...',
+    'Extracting experience & skills...',
+    'Structuring your resume...',
+  ],
+  jobs: [
+    'Checking your profile...',
+    'Searching matching roles...',
+    'Ranking best matches...',
+  ],
+  chat: [
+    'Reading your message...',
+    'Thinking through the best angle...',
+    'Drafting response...',
+  ],
+}
+
+const JOB_STATUS_RE = /\b(job|jobs|role|roles|hiring|openings?)\b/i
+
+function resolveDraftingMode(
+  draftingLabel: string,
+  latestUserContent: string,
+): DraftingMode {
+  if (draftingLabel.toLowerCase().includes('parsing')) {
+    return 'upload'
+  }
+  if (JOB_STATUS_RE.test(latestUserContent)) {
+    return 'jobs'
+  }
+  return 'chat'
+}
+
+interface LiveStatusIndicatorProps {
+  mode: DraftingMode
+}
+
+function LiveStatusIndicator({ mode }: LiveStatusIndicatorProps) {
+  const steps = STATUS_STEPS[mode]
+  const [stepIndex, setStepIndex] = useState(0)
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setStepIndex((prev) => (prev < steps.length - 1 ? prev + 1 : prev))
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [steps.length])
+
+  const label = steps[stepIndex]
+
+  return (
+    <div
+      className="relative flex h-6 items-center gap-3"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex h-6 w-6 shrink-0 items-center justify-center">
+        <CoraLogo size={22} />
+      </div>
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          aria-hidden="true"
+          className="h-3 w-3 shrink-0 animate-spin rounded-full border-[1.5px] border-slate-200 border-t-indigo-500 motion-reduce:animate-none"
+        />
+        <span
+          key={label}
+          className="cora-fade-in cora-status-shimmer truncate text-xs leading-5 font-medium whitespace-nowrap"
+        >
+          {label}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function isAllowedResumeFile(file: File): boolean {
+  const lowerName = file.name.toLowerCase()
+  const isPdf = lowerName.endsWith('.pdf') || file.type === 'application/pdf'
+  const isImage =
+    /\.(png|jpe?g|webp)$/i.test(lowerName) ||
+    ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+  return isPdf || isImage
+}
+
+function isImageFile(file: File): boolean {
+  const lowerName = file.name.toLowerCase()
+  return (
+    /\.(png|jpe?g|webp)$/i.test(lowerName) || file.type.startsWith('image/')
+  )
+}
+
+function validatePendingFile(file: File): string | null {
+  if (!isAllowedResumeFile(file)) {
+    return 'Unsupported file type. Please select a PDF, PNG, JPG, JPEG, or WebP resume.'
+  }
+  if (file.size === 0) {
+    return 'The selected file is empty. Please choose a valid resume file.'
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return 'That file exceeds the 5 MB upload limit. Please select a smaller PDF or image.'
+  }
+  return null
+}
+
+interface CoPilotPaneProps {
+  messages: ChatMessage[]
+  draftInput: string
+  attachedFileName: string | null
+  isMenuOpen: boolean
+  isDrafting?: boolean
+  draftingLabel?: string
+  firstName?: string | null
+  menuButtonRef?: RefObject<HTMLButtonElement | null>
+  onOpenMenu: () => void
+  onChangeDraft: (value: string) => void
+  onSendMessage: (overrideText?: string) => void
+  onEditMessage?: (messageId: string, nextContent: string) => void
+  onAttachPdf: (file: File, userMessage?: string) => void
+  onRemovePdf: () => void
+  onPasteResumeText: (rawText: string) => void
+  onLoadSampleProfile: () => void
+}
+
+export function CoPilotPane({
+  messages,
+  draftInput,
+  attachedFileName,
+  isMenuOpen,
+  isDrafting = false,
+  draftingLabel = 'Drafting',
+  firstName = null,
+  menuButtonRef,
+  onOpenMenu,
+  onChangeDraft,
+  onSendMessage,
+  onEditMessage,
+  onAttachPdf,
+  onRemovePdf,
+  onPasteResumeText,
+  onLoadSampleProfile,
+}: CoPilotPaneProps) {
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false)
+  const [pasteModalOpen, setPasteModalOpen] = useState(false)
+  const [pastedText, setPastedText] = useState('')
+  const [pendingFile, setPendingFile] = useState<File | null>(null)
+  const [fileError, setFileError] = useState<string | null>(null)
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
+  const [editingDraft, setEditingDraft] = useState('')
+
+  const plusContainerRef = useRef<HTMLDivElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const pasteTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const isNearBottomRef = useRef(true)
+
+  const hasUserTurn = messages.some((msg) => msg.role === 'user')
+  const showHeroWelcome = !hasUserTurn && !isDrafting
+  const visibleMessages = messages.filter((msg) => msg.id !== 'welcome-greeting')
+
+  const latestAssistantIndex = (() => {
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      if (visibleMessages[i].role === 'assistant') return i
+    }
+    return -1
+  })()
+
+  const latestUserContent = (() => {
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      if (visibleMessages[i].role === 'user') return visibleMessages[i].content
+    }
+    return ''
+  })()
+
+  const draftingMode = resolveDraftingMode(draftingLabel, latestUserContent)
+
+  function handleThreadScroll() {
+    const container = scrollContainerRef.current
+    if (!container) return
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight
+    isNearBottomRef.current = distanceFromBottom <= 120
+  }
+
+  useEffect(() => {
+    if (!hasUserTurn && !isDrafting) {
+      isNearBottomRef.current = true
+      return
+    }
+    const container = scrollContainerRef.current
+    if (container && isNearBottomRef.current) {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: 'smooth',
+      })
+    }
+  }, [hasUserTurn, visibleMessages.length, isDrafting])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`
+  }, [draftInput])
+
+  useEffect(() => {
+    if (!plusMenuOpen) return
+
+    function handleClickOutside(event: MouseEvent) {
+      if (
+        plusContainerRef.current &&
+        !plusContainerRef.current.contains(event.target as Node)
+      ) {
+        setPlusMenuOpen(false)
+      }
+    }
+
+    function handleEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setPlusMenuOpen(false)
+      }
+    }
+
+    document.addEventListener('mousedown', handleClickOutside)
+    document.addEventListener('keydown', handleEscape)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
+  }, [plusMenuOpen])
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+
+    if (pasteModalOpen && !dialog.open) {
+      dialog.showModal()
+      requestAnimationFrame(() => pasteTextareaRef.current?.focus())
+    } else if (!pasteModalOpen && dialog.open) {
+      dialog.close()
+    }
+  }, [pasteModalOpen])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!editingMessageId) return
+    const el = editTextareaRef.current
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange(end, end)
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`
+  }, [editingMessageId])
+
+  useEffect(() => {
+    if (!editingMessageId) return
+    const el = editTextareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`
+  }, [editingDraft, editingMessageId])
+
+  async function handleCopyMessage(messageId: string, content: string) {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        return
+      }
+      await navigator.clipboard.writeText(content)
+      setCopiedMessageId(messageId)
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedMessageId((prev) => (prev === messageId ? null : prev))
+        copyTimerRef.current = null
+      }, 1500)
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
+
+  function handleStartEdit(messageId: string, content: string) {
+    if (isDrafting) return
+    setEditingMessageId(messageId)
+    setEditingDraft(content)
+  }
+
+  function handleCancelEdit() {
+    setEditingMessageId(null)
+    setEditingDraft('')
+  }
+
+  function handleSaveEdit() {
+    if (!editingMessageId || isDrafting) return
+    const trimmed = editingDraft.trim()
+    if (!trimmed) return
+    const targetId = editingMessageId
+    setEditingMessageId(null)
+    setEditingDraft('')
+    onEditMessage?.(targetId, trimmed)
+  }
+
+  function handleEditKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      handleCancelEdit()
+    } else if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      handleSaveEdit()
+    }
+  }
+
+  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+
+    const validationError = validatePendingFile(file)
+    if (validationError) {
+      setPendingFile(null)
+      setFileError(validationError)
+      textareaRef.current?.focus()
+      return
+    }
+
+    setFileError(null)
+    setPendingFile(file)
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }
+
+  function handleClearPendingFile() {
+    setPendingFile(null)
+    setFileError(null)
+    textareaRef.current?.focus()
+  }
+
+  function dispatchSubmit() {
+    if (isDrafting) return
+    const trimmed = draftInput.trim()
+
+    if (pendingFile) {
+      const fileToSend = pendingFile
+      setPendingFile(null)
+      setFileError(null)
+      onChangeDraft('')
+      onAttachPdf(fileToSend, trimmed)
+      return
+    }
+
+    if (!trimmed && !attachedFileName) return
+    setFileError(null)
+    onSendMessage()
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    dispatchSubmit()
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      dispatchSubmit()
+    }
+  }
+
+  function handlePasteSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = pastedText.trim()
+    if (!trimmed) return
+    onPasteResumeText(trimmed)
+    setPastedText('')
+    setPasteModalOpen(false)
+  }
+
+  const canSend = Boolean(
+    (draftInput.trim().length > 0 || pendingFile !== null || attachedFileName) &&
+      !isDrafting,
+  )
+
+  return (
+    <section
+      aria-label="Session"
+      className="no-print flex h-full min-h-0 flex-1 flex-col overflow-clip rounded-xl border border-[#E5E7EB] bg-white shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
+    >
+      {/* Ultra-Minimal Header (48px, desktop only — mobile uses top navbar hamburger) */}
+      <div className="hidden h-12 shrink-0 items-center border-b border-slate-200 px-3.5 lg:flex">
+        <button
+          ref={menuButtonRef}
+          type="button"
+          onClick={onOpenMenu}
+          aria-label="Open menu"
+          aria-expanded={isMenuOpen}
+          aria-controls="cora-menu-drawer"
+          title="Open menu"
+          className="rounded-md p-1.5 text-slate-600 transition-[color,background-color,transform] duration-100 hover:bg-slate-100 hover:text-slate-900 active:scale-95 motion-reduce:transition-none"
+        >
+          <Menu className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Scrollable Thread or Centered Grand Welcome */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleThreadScroll}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-5"
+      >
+        {showHeroWelcome ? (
+          <div className="cora-fade-in flex min-h-full flex-col items-center justify-center px-3 py-8 text-center">
+            <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)]">
+              <CoraLogo size={44} />
+            </div>
+
+            <h2 className="font-serif text-[2.125rem] leading-[1.15] font-normal tracking-tight text-slate-900 sm:text-[2.375rem]">
+              {firstName
+                ? `Welcome back, ${firstName}.`
+                : "Let's build your next resume."}
+            </h2>
+
+            <p className="mx-auto mt-2.5 max-w-sm text-sm leading-relaxed text-slate-500">
+              Tell me the role you&apos;re targeting, or upload a PDF or image to
+              get started.
+            </p>
+
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Upload resume (PDF or image)"
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+              >
+                <FileUp className="size-3.5 text-slate-500" aria-hidden="true" />
+                <span>Upload my resume (PDF / image)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onSendMessage('I am targeting a Software Engineer role.')
+                }
+                className="rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+              >
+                Target a Software Engineer role
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onSendMessage('Help me improve my project bullets.')
+                }
+                className="rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+              >
+                Improve my project bullets
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="cora-fade-in space-y-6">
+            {visibleMessages.map((msg, index) => {
+              if (msg.role === 'assistant') {
+                const showFollowUps =
+                  index === latestAssistantIndex &&
+                  msg.followUps &&
+                  msg.followUps.length > 0
+                const isCopied = copiedMessageId === msg.id
+
+                return (
+                  <div key={msg.id} className="cora-msg-in group space-y-2.5">
+                    <div className="flex items-start gap-3">
+                      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center">
+                        <CoraLogo size={22} />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="text-sm leading-relaxed whitespace-pre-line text-slate-800">
+                          {msg.content}
+                        </p>
+                        {msg.statusLabel && (
+                          <p className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                            <Check
+                              className="size-3.5 text-[#10B981]"
+                              aria-hidden="true"
+                            />
+                            <span>{msg.statusLabel}</span>
+                          </p>
+                        )}
+                        <div className="flex items-center gap-1 pt-0.5 opacity-70 transition-opacity duration-150 focus-within:opacity-100 motion-reduce:transition-none lg:opacity-0 lg:group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyMessage(msg.id, msg.content)
+                            }
+                            aria-label={isCopied ? 'Copied' : 'Copy message'}
+                            title={isCopied ? 'Copied' : 'Copy message'}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                          >
+                            {isCopied ? (
+                              <Check
+                                className="size-3.5 text-[#10B981]"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Copy className="size-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {showFollowUps && (
+                      <div className="flex flex-wrap gap-1.5 pl-9">
+                        {msg.followUps!.slice(0, 3).map((prompt) => (
+                          <button
+                            key={prompt}
+                            type="button"
+                            onClick={() => onSendMessage(prompt)}
+                            className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 transition-colors duration-150 hover:bg-slate-100 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+
+              const isCopied = copiedMessageId === msg.id
+              const isEditing = editingMessageId === msg.id
+              const isPureFileUpload = Boolean(
+                msg.attachedFileName &&
+                  (!msg.content.trim() ||
+                    msg.content.trim() === `Uploaded ${msg.attachedFileName}`),
+              )
+              const canEdit =
+                Boolean(onEditMessage) && !isDrafting && !isPureFileUpload
+
+              return (
+                <div
+                  key={msg.id}
+                  className="cora-msg-in group flex flex-col items-end gap-1.5"
+                >
+                  {msg.attachedFileName && (
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600">
+                      <FileText
+                        className="size-3.5 text-slate-400"
+                        aria-hidden="true"
+                      />
+                      <span>{msg.attachedFileName}</span>
+                    </span>
+                  )}
+
+                  {isEditing ? (
+                    <div className="w-full max-w-[88%] rounded-xl border border-slate-300 bg-white p-2.5 shadow-xs focus-within:border-slate-900">
+                      <textarea
+                        ref={editTextareaRef}
+                        aria-label="Edit message"
+                        rows={2}
+                        value={editingDraft}
+                        onChange={(e) => setEditingDraft(e.target.value)}
+                        onKeyDown={handleEditKeyDown}
+                        className="max-h-56 min-h-12 w-full resize-none bg-transparent text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      />
+                      <div className="mt-2 flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleCancelEdit}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!editingDraft.trim() || isDrafting}
+                          onClick={handleSaveEdit}
+                          className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                        >
+                          Save &amp; Send
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="max-w-[82%] rounded-2xl rounded-br-sm border border-slate-200/80 bg-slate-100/90 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-line text-slate-900">
+                        {msg.content}
+                      </div>
+                      <div className="flex items-center gap-1 opacity-70 transition-opacity duration-150 focus-within:opacity-100 motion-reduce:transition-none lg:opacity-0 lg:group-hover:opacity-100">
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => handleStartEdit(msg.id, msg.content)}
+                            aria-label="Edit message"
+                            title="Edit message"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                          >
+                            <Pencil className="size-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyMessage(msg.id, msg.content)
+                          }
+                          aria-label={isCopied ? 'Copied' : 'Copy message'}
+                          title={isCopied ? 'Copied' : 'Copy message'}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                        >
+                          {isCopied ? (
+                            <Check
+                              className="size-3.5 text-[#10B981]"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Copy className="size-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )
+            })}
+
+            {isDrafting && <LiveStatusIndicator key={draftingMode} mode={draftingMode} />}
+          </div>
+        )}
+      </div>
+
+      {/* Pinned Modern Floating Composer with Interactive + Popover */}
+      <form
+        onSubmit={handleSubmit}
+        className="shrink-0 bg-white px-4 pt-2 pb-4"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+          onChange={handleFileChange}
+          aria-label="Upload resume (PDF or image)"
+          className="visually-hidden"
+        />
+
+        <label htmlFor="copilot-chat-input" className="visually-hidden">
+          Ask CORA or share project details
+        </label>
+
+        <div className="relative rounded-2xl border border-slate-200/80 bg-white px-3 py-2.5 shadow-[0_2px_12px_rgba(15,23,42,0.04)] transition-[border-color,box-shadow] duration-150 focus-within:border-indigo-400/70 focus-within:ring-2 focus-within:ring-indigo-100 motion-reduce:transition-none">
+          {fileError && (
+            <p role="alert" className="mb-2 px-1 text-xs text-rose-600">
+              {fileError}
+            </p>
+          )}
+
+          {(pendingFile || attachedFileName) && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {pendingFile && (
+                <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
+                  {isImageFile(pendingFile) ? (
+                    <Image
+                      className="size-3.5 shrink-0 text-indigo-500"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileText
+                      className="size-3.5 shrink-0 text-slate-500"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span
+                    className="max-w-[200px] truncate"
+                    title={pendingFile.name}
+                  >
+                    {pendingFile.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleClearPendingFile}
+                    aria-label={`Remove ${pendingFile.name}`}
+                    className="shrink-0 rounded text-slate-400 transition-colors hover:text-slate-700"
+                  >
+                    <X className="size-3" aria-hidden="true" />
+                  </button>
+                </span>
+              )}
+
+              {attachedFileName && (
+                <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
+                  <FileText
+                    className="size-3.5 shrink-0 text-slate-500"
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="max-w-[200px] truncate"
+                    title={attachedFileName}
+                  >
+                    {attachedFileName}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onRemovePdf}
+                    aria-label="Remove attached PDF"
+                    className="shrink-0 rounded text-slate-400 transition-colors hover:text-slate-700"
+                  >
+                    <X className="size-3" aria-hidden="true" />
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
+            <div ref={plusContainerRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={plusMenuOpen}
+                aria-label="Add resume context"
+                onClick={() => setPlusMenuOpen((prev) => !prev)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+              >
+                <Plus className="size-4" aria-hidden="true" />
+              </button>
+
+              {plusMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Resume input options"
+                  className="cora-menu-in origin-bottom-left absolute bottom-full left-0 z-20 mb-2 w-56 rounded-lg border border-slate-200 bg-white py-1.5 shadow-md"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isDrafting}
+                    onClick={() => {
+                      setPlusMenuOpen(false)
+                      fileInputRef.current?.click()
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <FileUp
+                      className="size-3.5 text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <span>Upload resume (PDF or image)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPlusMenuOpen(false)
+                      setPasteModalOpen(true)
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
+                  >
+                    <ClipboardPaste
+                      className="size-3.5 text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <span>Paste Resume Text</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPlusMenuOpen(false)
+                      onLoadSampleProfile()
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
+                  >
+                    <Layers
+                      className="size-3.5 text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <span>Load Sample Draft</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <textarea
+              ref={textareaRef}
+              id="copilot-chat-input"
+              name="copilot_chat"
+              rows={1}
+              value={draftInput}
+              onChange={(e) => onChangeDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask CORA or share project details..."
+              className="max-h-36 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none"
+            />
+
+            <button
+              type="submit"
+              disabled={!canSend}
+              aria-label="Send message"
+              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-[color,background-color,transform] duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+                canSend
+                  ? 'bg-slate-900 text-white shadow-xs hover:bg-slate-800 active:scale-[0.98]'
+                  : 'cursor-not-allowed bg-slate-100 text-slate-400'
+              }`}
+            >
+              <ArrowUp className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </form>
+
+      {/* Native Modal for Paste Resume Text */}
+      <dialog
+        ref={dialogRef}
+        onClose={() => setPasteModalOpen(false)}
+        aria-labelledby="paste-resume-title"
+        className="m-auto w-[calc(100%-2rem)] max-w-lg rounded-xl border border-slate-200 bg-white p-5 text-slate-900 shadow-lg backdrop:bg-slate-900/25"
+      >
+        <form onSubmit={handlePasteSubmit}>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2
+                id="paste-resume-title"
+                className="text-sm font-semibold text-slate-900"
+              >
+                Paste Resume Text
+              </h2>
+              <p className="mt-1 text-xs text-slate-500">
+                Paste raw text from an existing resume. CORA extracts only
+                stated skills and bullets without inventing metrics.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPasteModalOpen(false)}
+              aria-label="Close modal"
+              className="rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <textarea
+            ref={pasteTextareaRef}
+            value={pastedText}
+            onChange={(e) => setPastedText(e.target.value)}
+            rows={8}
+            placeholder="Paste your name, skills, and project or internship bullets..."
+            className="mt-3 w-full resize-y rounded-lg border border-slate-300 bg-white p-3 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+          />
+
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPasteModalOpen(false)}
+              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!pastedText.trim()}
+              className="rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
+            >
+              Import &amp; Fact-Lock
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+  )
+}
