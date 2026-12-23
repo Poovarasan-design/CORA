@@ -7,7 +7,7 @@ interface AuthGateProps {
 
 export function AuthGate({ onContinueAsGuest }: AuthGateProps) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-cora-paper px-4 py-8 text-cora-slate">
+    <div className="flex min-h-dvh w-full flex-col items-center justify-center bg-cora-paper px-4 py-8 text-cora-slate">
       <div className="w-full max-w-sm">
         <div className="mb-3 flex justify-center">
           <CoraLogo size={40} />

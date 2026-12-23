@@ -177,6 +177,11 @@ export function CoPilotPane({
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
   const [editingDraft, setEditingDraft] = useState('')
+  const [isCompactViewport, setIsCompactViewport] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(max-width: 639.98px)').matches
+      : false,
+  )
 
   const plusContainerRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -231,8 +236,22 @@ export function CoPilotPane({
   }, [hasUserTurn, visibleMessages.length, isDrafting])
 
   useEffect(() => {
+    if (typeof window === 'undefined') return
+    const media = window.matchMedia('(max-width: 639.98px)')
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsCompactViewport(event.matches)
+    }
+    media.addEventListener('change', handleChange)
+    return () => media.removeEventListener('change', handleChange)
+  }, [])
+
+  useEffect(() => {
     const el = textareaRef.current
     if (!el) return
+    if (!draftInput) {
+      el.style.height = ''
+      return
+    }
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 144)}px`
   }, [draftInput])
@@ -447,15 +466,15 @@ export function CoPilotPane({
       <div
         ref={scrollContainerRef}
         onScroll={handleThreadScroll}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-5"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-5 sm:py-5"
       >
         {showHeroWelcome ? (
-          <div className="cora-fade-in flex min-h-full flex-col items-center justify-center px-3 py-8 text-center">
-            <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)]">
+          <div className="cora-fade-in flex min-h-full flex-col items-center justify-center px-1 py-4 text-center sm:px-3 sm:py-8">
+            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)] sm:mb-5">
               <CoraLogo size={44} />
             </div>
 
-            <h2 className="font-serif text-[2.125rem] leading-[1.15] font-normal tracking-tight text-slate-900 sm:text-[2.375rem]">
+            <h2 className="font-serif text-[1.875rem] leading-[1.15] font-normal tracking-tight text-slate-900 sm:text-[2.375rem]">
               {firstName
                 ? `Welcome back, ${firstName}.`
                 : "Let's build your next resume."}
@@ -466,14 +485,14 @@ export function CoPilotPane({
               get started.
             </p>
 
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+            <div className="mx-auto mt-5 flex w-full max-w-sm flex-col justify-center gap-2.5 sm:mt-6 sm:max-w-none sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title="Upload resume (PDF or image)"
-                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
               >
-                <FileUp className="size-3.5 text-slate-500" aria-hidden="true" />
+                <FileUp className="size-3.5 shrink-0 text-slate-500" aria-hidden="true" />
                 <span>Upload my resume (PDF / image)</span>
               </button>
 
@@ -482,7 +501,7 @@ export function CoPilotPane({
                 onClick={() =>
                   onSendMessage('I am targeting a Software Engineer role.')
                 }
-                className="rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                className="w-full rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
               >
                 Target a Software Engineer role
               </button>
@@ -492,7 +511,7 @@ export function CoPilotPane({
                 onClick={() =>
                   onSendMessage('Help me improve my project bullets.')
                 }
-                className="rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                className="w-full rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
               >
                 Improve my project bullets
               </button>
@@ -672,7 +691,7 @@ export function CoPilotPane({
       {/* Pinned Modern Floating Composer with Interactive + Popover */}
       <form
         onSubmit={handleSubmit}
-        className="shrink-0 bg-white px-4 pt-2 pb-4"
+        className="shrink-0 bg-white px-3 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:px-4 lg:pb-4"
       >
         <input
           ref={fileInputRef}
@@ -830,8 +849,12 @@ export function CoPilotPane({
               value={draftInput}
               onChange={(e) => onChangeDraft(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask CORA or share project details..."
-              className="max-h-36 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none"
+              placeholder={
+                isCompactViewport
+                  ? 'Ask CORA or upload resume...'
+                  : 'Ask CORA or share project details...'
+              }
+              className="max-h-36 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-slate-900 placeholder:truncate placeholder:text-slate-400 focus:outline-none"
             />
 
             <button

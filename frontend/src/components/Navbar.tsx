@@ -136,7 +136,7 @@ export function Navbar({
 
   return (
     <>
-      <header className="no-print z-30 h-14 shrink-0 border-b border-[#E2E8F0] bg-[#FAF9F6]">
+      <header className="no-print relative z-30 h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 border-b border-[#E2E8F0] bg-[#FAF9F6] pt-[env(safe-area-inset-top)] lg:h-14 lg:pt-0">
         <div className="relative mx-auto flex h-full w-full max-w-[1440px] items-center justify-between gap-3 px-3 sm:px-6">
           {/* Left: Hamburger on mobile/tablet, CORA wordmark on desktop */}
           <div className="flex items-center">

@@ -730,7 +730,7 @@ export function ResumeBuilderPane({
       </div>
 
       {/* Independently Scrollable Preview Frame */}
-      <div className="print-reset flex-1 min-h-0 overflow-y-auto bg-cora-sand p-3 sm:p-4">
+      <div className="print-reset flex-1 min-h-0 overflow-y-auto overscroll-contain bg-cora-sand p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:p-4 sm:pb-[calc(1rem+env(safe-area-inset-bottom))] lg:pb-4">
         {/* Page View Panel */}
         <div
           role="tabpanel"

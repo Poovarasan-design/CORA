@@ -1920,7 +1920,7 @@ export function App() {
 
   if (!authInitialized) {
     return (
-      <div className="flex h-screen items-center justify-center bg-cora-paper text-cora-slate">
+      <div className="flex h-dvh w-full items-center justify-center bg-cora-paper text-cora-slate">
         <span className="text-sm font-semibold tracking-tight text-slate-500">
           CORA
         </span>
@@ -1949,7 +1949,7 @@ export function App() {
   }
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-cora-paper text-cora-slate print:h-auto print:overflow-visible">
+    <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-cora-paper text-cora-slate print:h-auto print:overflow-visible">
       <Navbar
         isSignedIn={Boolean(authUser)}
         userInitial={userInitial}
