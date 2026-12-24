@@ -9,16 +9,16 @@ import re
 from contextvars import ContextVar
 from functools import lru_cache
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 
 from google import genai
 from google.genai import types
 from groq import Groq
 from loguru import logger
 
-ROUTER_CHAT_MODEL = os.getenv("GEMINI_QUESTION_MODEL", "gemini-3.5-flash-lite")
-SYNTHESIS_MODEL = os.getenv("GEMINI_REWRITE_MODEL", "gemini-3.8-flash")
-GEMINI_TIMEOUT_MS = 12000
+ROUTER_CHAT_MODEL = os.getenv("GEMINI_QUESTION_MODEL", "gemini-2.5-flash")
+SYNTHESIS_MODEL = os.getenv("GEMINI_REWRITE_MODEL", "gemini-2.5-flash")
+GEMINI_TIMEOUT_MS = 10000
 # `attempts` includes the original call, so 1 = max_retries=0 (instant fallback to Groq).
 GEMINI_MAX_ATTEMPTS = 1
 _last_llm_meta: ContextVar[tuple[str, int] | None] = ContextVar(
@@ -164,30 +164,32 @@ async def generate_text(
     model: str = ROUTER_CHAT_MODEL,
     temperature: float = 0.25,
     json_mode: bool = False,
+    skip_gemini: bool = False,
 ) -> str:
     """Call Gemini first, falling back safely to Groq if Gemini fails or rate-limits."""
     if not messages:
         raise LLMServiceError("At least one message is required")
 
     total_start = time.perf_counter()
-    try:
-        text = await asyncio.to_thread(
-            _call_gemini_sync,
-            model=model,
-            system_prompt=system_prompt,
-            messages=messages,
-            temperature=temperature,
-            json_mode=json_mode,
-        )
-        _last_llm_meta.set(("gemini", int((time.perf_counter() - total_start) * 1000)))
-        return text
-    except Exception as exc:
-        logger.warning(
-            "Primary Gemini call failed; attempting Groq fallback",
-            gemini_model=model,
-            error_type=type(exc).__name__,
-            elapsed_ms=int((time.perf_counter() - total_start) * 1000),
-        )
+    if not skip_gemini:
+        try:
+            text = await asyncio.to_thread(
+                _call_gemini_sync,
+                model=model,
+                system_prompt=system_prompt,
+                messages=messages,
+                temperature=temperature,
+                json_mode=json_mode,
+            )
+            _last_llm_meta.set(("gemini", int((time.perf_counter() - total_start) * 1000)))
+            return text
+        except Exception as exc:
+            logger.warning(
+                "Primary Gemini call failed; attempting Groq fallback",
+                gemini_model=model,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.perf_counter() - total_start) * 1000),
+            )
 
     for groq_model in GROQ_FALLBACK_MODELS:
         groq_start = time.perf_counter()
@@ -243,6 +245,7 @@ async def generate_json(
     messages: list[dict[str, str]],
     model: str = ROUTER_CHAT_MODEL,
     temperature: float = 0.1,
+    skip_gemini: bool = False,
 ) -> dict[str, Any]:
     """Generate and parse a JSON object from the active LLM with Groq fallback."""
     raw = await generate_text(
@@ -251,8 +254,175 @@ async def generate_json(
         model=model,
         temperature=temperature,
         json_mode=True,
+        skip_gemini=skip_gemini,
     )
     return _extract_json_object(raw)
+
+
+def _stream_gemini_chunks_to_queue(
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, Any]],
+    *,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+) -> None:
+    emitted = False
+    try:
+        client = _get_gemini_client()
+        if client is None:
+            raise LLMServiceError("GEMINI_API_KEY is not configured")
+        stream = client.models.generate_content_stream(
+            model=model,
+            contents=_to_gemini_contents(messages),
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                temperature=temperature,
+            ),
+        )
+        for chunk in stream:
+            piece = getattr(chunk, "text", None) or ""
+            if piece:
+                emitted = True
+                loop.call_soon_threadsafe(queue.put_nowait, ("delta", piece))
+        if not emitted:
+            raise LLMServiceError(f"Empty stream from Gemini model {model}")
+        loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+    except Exception as exc:
+        loop.call_soon_threadsafe(queue.put_nowait, ("error", (exc, emitted)))
+
+
+def _stream_groq_chunks_to_queue(
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, Any]],
+    *,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+) -> None:
+    emitted = False
+    try:
+        client = _get_groq_client()
+        if client is None:
+            raise LLMServiceError("GROQ_API_KEY is not configured")
+        groq_messages = [{"role": "system", "content": system_prompt}, *messages]
+        stream = client.chat.completions.create(
+            model=model,
+            messages=groq_messages,
+            temperature=temperature,
+            stream=True,
+        )
+        for chunk in stream:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            piece = getattr(delta, "content", None) or "" if delta is not None else ""
+            if piece:
+                emitted = True
+                loop.call_soon_threadsafe(queue.put_nowait, ("delta", piece))
+        if not emitted:
+            raise LLMServiceError(f"Empty stream from Groq model {model}")
+        loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+    except Exception as exc:
+        loop.call_soon_threadsafe(queue.put_nowait, ("error", (exc, emitted)))
+
+
+async def stream_text(
+    *,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    model: str = ROUTER_CHAT_MODEL,
+    temperature: float = 0.4,
+) -> AsyncIterator[str]:
+    """Stream text deltas from Gemini Flash, falling back to Groq streaming if needed."""
+    if not messages:
+        raise LLMServiceError("At least one message is required")
+
+    loop = asyncio.get_running_loop()
+    total_start = time.perf_counter()
+
+    gemini_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    gemini_task = asyncio.create_task(
+        asyncio.to_thread(
+            _stream_gemini_chunks_to_queue,
+            loop,
+            gemini_queue,
+            model=model,
+            system_prompt=system_prompt,
+            messages=messages,
+            temperature=temperature,
+        )
+    )
+    emitted_any = False
+    gemini_ok = False
+    while True:
+        kind, payload = await gemini_queue.get()
+        if kind == "delta":
+            emitted_any = True
+            yield payload
+        elif kind == "done":
+            gemini_ok = True
+            break
+        elif kind == "error":
+            exc, _ = payload
+            logger.warning(
+                "Gemini stream failed; falling back to Groq",
+                gemini_model=model,
+                error_type=type(exc).__name__,
+                emitted_any=emitted_any,
+            )
+            break
+    await gemini_task
+    if gemini_ok:
+        _last_llm_meta.set(("gemini-stream", int((time.perf_counter() - total_start) * 1000)))
+        return
+    if emitted_any:
+        return
+
+    for groq_model in GROQ_FALLBACK_MODELS:
+        groq_start = time.perf_counter()
+        groq_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        groq_task = asyncio.create_task(
+            asyncio.to_thread(
+                _stream_groq_chunks_to_queue,
+                loop,
+                groq_queue,
+                model=groq_model,
+                system_prompt=system_prompt,
+                messages=messages,
+                temperature=temperature,
+            )
+        )
+        groq_emitted = False
+        groq_ok = False
+        while True:
+            kind, payload = await groq_queue.get()
+            if kind == "delta":
+                groq_emitted = True
+                yield payload
+            elif kind == "done":
+                groq_ok = True
+                break
+            elif kind == "error":
+                exc, _ = payload
+                logger.warning(
+                    "Groq stream model failed",
+                    groq_model=groq_model,
+                    error_type=type(exc).__name__,
+                )
+                break
+        await groq_task
+        if groq_ok:
+            _last_llm_meta.set(("groq-stream", int((time.perf_counter() - groq_start) * 1000)))
+            return
+        if groq_emitted:
+            return
+
+    _last_llm_meta.set(("error", int((time.perf_counter() - total_start) * 1000)))
+    raise LLMServiceError("All streaming LLM providers failed or are unavailable")
 
 
 def _extract_grounding_urls(response: Any) -> list[str]:

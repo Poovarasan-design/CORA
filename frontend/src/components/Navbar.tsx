@@ -217,15 +217,20 @@ export function Navbar({
 
           <div className="flex items-center gap-2.5">
             {atsScore && (
-              <div ref={atsContainerRef} className="relative hidden sm:block">
+              <div
+                ref={atsContainerRef}
+                onMouseEnter={() => setAtsOpen(true)}
+                onMouseLeave={() => setAtsOpen(false)}
+                className="relative hidden sm:block"
+              >
                 <button
                   ref={atsTriggerRef}
                   type="button"
                   aria-expanded={atsOpen}
                   aria-controls="cora-ats-score-popover"
                   onClick={() => setAtsOpen((prev) => !prev)}
-                  title="View ATS score breakdown"
-                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-medium tracking-wide text-slate-700 uppercase tabular-nums transition-colors duration-150 hover:border-slate-300 hover:bg-white focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                  title="Hover or click for ATS score breakdown"
+                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-medium tracking-wide text-slate-700 uppercase tabular-nums transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-white active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
                 >
                   <span>
                     ATS SCORE:{' '}
@@ -248,8 +253,9 @@ export function Navbar({
                     id="cora-ats-score-popover"
                     role="dialog"
                     aria-label="ATS score breakdown"
-                    className="cora-menu-in origin-top-right absolute top-full right-0 mt-1.5 w-60 rounded-lg border border-slate-200 bg-white p-3 shadow-sm"
+                    className="cora-menu-in origin-top-right absolute top-full right-0 pt-1.5"
                   >
+                    <div className="w-60 rounded-md border border-slate-200 bg-white p-3 shadow-sm">
                     <div className="flex items-baseline justify-between gap-2 border-b border-slate-100 pb-2">
                       <span className="font-mono text-[11px] font-semibold tracking-wide text-slate-800 uppercase">
                         ATS Breakdown
@@ -295,6 +301,7 @@ export function Navbar({
                         ? `${atsScore.label} · Single-column safe`
                         : 'Add skills, role, or upload a PDF to compute your live score.'}
                     </p>
+                    </div>
                   </div>
                 )}
               </div>
@@ -305,7 +312,7 @@ export function Navbar({
                 ref={signInButtonRef}
                 type="button"
                 onClick={openAuthModal}
-                className="inline-flex items-center rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 transition-[color,background-color,transform] duration-150 hover:bg-slate-50 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                className="inline-flex items-center rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 transition-[color,background-color,border-color,transform] duration-100 hover:bg-slate-50 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
               >
                 <span>Sign in</span>
               </button>

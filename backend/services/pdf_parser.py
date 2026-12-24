@@ -61,7 +61,7 @@ _RESUME_SCHEMA_INSTRUCTION = """Return ONLY valid JSON matching this exact struc
     "bullets": [{"id": "bullet-1", "entryId": "exp-1", "probeKey": "exp-1", "text": "", "sourceFact": "", "isLiveVerified": true}]
   },
   "verified_facts": ["short factual statement 1", "short factual statement 2"],
-  "summary_message": "1-2 short natural sentences summarizing what was extracted, ending with ONE simple follow-up question."
+  "summary_message": "Speak directly to the user in SECOND PERSON ('I've extracted your resume...'), NEVER third person (no '[Name]'s resume', 'his/her experience'). Format concisely with Markdown: 1 short confirmation line, 1-2 crisp bullet points highlighting immediate wins or missing metrics/skills, and clear next steps (sharpen bullets, check ATS breakdown, or explore matching jobs). NEVER ask robotic export/format questions."
 }"""
 
 PDF_PARSE_SYSTEM_PROMPT = f"""You are CORA's resume parser.
@@ -309,9 +309,16 @@ def _finalize_parsed_resume(
         skill_count = sum(
             len(g.get("items", [])) for g in normalized_resume["skills"]
         )
+        bullet_count = len(normalized_resume["bullets"])
+        win_hint = (
+            "Add measurable outcomes (numbers, latency, %, or scale) to your strongest project or experience bullets."
+            if bullet_count > 0
+            else "Add 2–3 impact bullets under your experience or projects so recruiters see concrete outcomes."
+        )
         summary_message = (
-            f"Pulled {filename} into your preview ({exp_count} experience entries, {proj_count} projects, "
-            f"{skill_count} skills). Which role and company are you targeting so we can match this to what they care about?"
+            f"I've extracted your resume from **{filename}** — **{exp_count}** experience, **{proj_count}** projects, and **{skill_count}** skills.\n\n"
+            f"- **Quick win:** {win_hint}\n"
+            f"- **Next steps:** Share your target role so we can **sharpen your bullets**, hover **ATS SCORE** above to inspect your breakdown, or open **Jobs** to explore matching roles."
         )
 
     return {

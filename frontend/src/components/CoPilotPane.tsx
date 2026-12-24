@@ -61,22 +61,99 @@ function resolveDraftingMode(
   return 'chat'
 }
 
-interface LiveStatusIndicatorProps {
-  mode: DraftingMode
+function renderInlineMarkdown(text: string, keyPrefix: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-slate-900">
+          {part.slice(2, -2)}
+        </strong>
+      )
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={`${keyPrefix}-c-${idx}`}
+          className="rounded border border-slate-200 bg-slate-100 px-1 py-0.5 font-mono text-[12px] text-slate-800"
+        >
+          {part.slice(1, -1)}
+        </code>
+      )
+    }
+    return part
+  })
 }
 
-function LiveStatusIndicator({ mode }: LiveStatusIndicatorProps) {
+function AssistantMarkdown({ content }: { content: string }) {
+  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  const blocks: { kind: 'p' | 'ul'; items: string[] }[] = []
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/)
+    if (bulletMatch) {
+      const last = blocks[blocks.length - 1]
+      if (last && last.kind === 'ul') {
+        last.items.push(bulletMatch[1])
+      } else {
+        blocks.push({ kind: 'ul', items: [bulletMatch[1]] })
+      }
+    } else {
+      const last = blocks[blocks.length - 1]
+      if (last && last.kind === 'p') {
+        last.items.push(trimmed)
+      } else {
+        blocks.push({ kind: 'p', items: [trimmed] })
+      }
+    }
+  }
+
+  return (
+    <div className="space-y-1.5 text-sm leading-relaxed text-slate-800">
+      {blocks.map((block, bIdx) =>
+        block.kind === 'ul' ? (
+          <ul key={`ul-${bIdx}`} className="list-disc space-y-1 pl-4">
+            {block.items.map((item, iIdx) => (
+              <li key={`li-${bIdx}-${iIdx}`}>
+                {renderInlineMarkdown(item, `${bIdx}-${iIdx}`)}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p key={`p-${bIdx}`} className="whitespace-pre-line">
+            {block.items.map((line, lIdx) => (
+              <span key={`l-${bIdx}-${lIdx}`}>
+                {lIdx > 0 ? '\n' : null}
+                {renderInlineMarkdown(line, `${bIdx}-${lIdx}`)}
+              </span>
+            ))}
+          </p>
+        ),
+      )}
+    </div>
+  )
+}
+
+interface LiveStatusIndicatorProps {
+  mode: DraftingMode
+  customLabel?: string
+}
+
+function LiveStatusIndicator({ mode, customLabel }: LiveStatusIndicatorProps) {
   const steps = STATUS_STEPS[mode]
   const [stepIndex, setStepIndex] = useState(0)
 
   useEffect(() => {
     const timer = window.setInterval(() => {
       setStepIndex((prev) => (prev < steps.length - 1 ? prev + 1 : prev))
-    }, 1800)
+    }, 1500)
     return () => window.clearInterval(timer)
   }, [steps.length])
 
-  const label = steps[stepIndex]
+  const label =
+    customLabel && customLabel !== 'Drafting' ? customLabel : steps[stepIndex]
 
   return (
     <div
@@ -490,7 +567,7 @@ export function CoPilotPane({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title="Upload resume (PDF or image)"
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-200/90 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] motion-reduce:transition-none sm:w-auto sm:px-3.5 sm:py-1.5"
               >
                 <FileUp className="size-3.5 shrink-0 text-slate-500" aria-hidden="true" />
                 <span>Upload my resume (PDF / image)</span>
@@ -501,7 +578,7 @@ export function CoPilotPane({
                 onClick={() =>
                   onSendMessage('I am targeting a Software Engineer role.')
                 }
-                className="w-full rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
+                className="w-full rounded-md border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] motion-reduce:transition-none sm:w-auto sm:px-3.5 sm:py-1.5"
               >
                 Target a Software Engineer role
               </button>
@@ -511,7 +588,7 @@ export function CoPilotPane({
                 onClick={() =>
                   onSendMessage('Help me improve my project bullets.')
                 }
-                className="w-full rounded-full border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:w-auto sm:px-3.5 sm:py-1.5"
+                className="w-full rounded-md border border-slate-200/90 bg-white px-4 py-2.5 text-center text-xs font-medium text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] motion-reduce:transition-none sm:w-auto sm:px-3.5 sm:py-1.5"
               >
                 Improve my project bullets
               </button>
@@ -534,9 +611,7 @@ export function CoPilotPane({
                         <CoraLogo size={22} />
                       </div>
                       <div className="min-w-0 flex-1 space-y-1.5">
-                        <p className="text-sm leading-relaxed whitespace-pre-line text-slate-800">
-                          {msg.content}
-                        </p>
+                        <AssistantMarkdown content={msg.content} />
                         {msg.statusLabel && (
                           <p className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                             <Check
@@ -683,7 +758,13 @@ export function CoPilotPane({
               )
             })}
 
-            {isDrafting && <LiveStatusIndicator key={draftingMode} mode={draftingMode} />}
+            {isDrafting && (
+              <LiveStatusIndicator
+                key={draftingMode}
+                mode={draftingMode}
+                customLabel={draftingLabel}
+              />
+            )}
           </div>
         )}
       </div>
@@ -778,7 +859,7 @@ export function CoPilotPane({
                 aria-expanded={plusMenuOpen}
                 aria-label="Add resume context"
                 onClick={() => setPlusMenuOpen((prev) => !prev)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 transition-[color,background-color,transform] duration-100 hover:bg-slate-100 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
               >
                 <Plus className="size-4" aria-hidden="true" />
               </button>
@@ -861,7 +942,7 @@ export function CoPilotPane({
               type="submit"
               disabled={!canSend}
               aria-label="Send message"
-              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-[color,background-color,transform] duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-[color,background-color,transform] duration-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
                 canSend
                   ? 'bg-slate-900 text-white shadow-xs hover:bg-slate-800 active:scale-[0.98]'
                   : 'cursor-not-allowed bg-slate-100 text-slate-400'

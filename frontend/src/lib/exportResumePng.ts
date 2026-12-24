@@ -3,6 +3,7 @@ import type {
   ResumeTemplateId,
   VerifiedBullet,
 } from '../types/cora'
+import { type FormattedSegment, parseBoldSegments } from './formatResumeText'
 
 const A4_WIDTH = 1588 // ~2x A4 @ 96dpi (794 x 1123)
 const A4_MIN_HEIGHT = 2246
@@ -273,18 +274,107 @@ function renderResumePass(
     y += bodyLineHeight + 2
   }
 
+  function wrapFormattedLines(
+    text: string,
+    maxWidth: number,
+    regularFont: string,
+    boldFont: string,
+  ): FormattedSegment[][] {
+    const paragraphs = text.split('\n')
+    const allLines: FormattedSegment[][] = []
+
+    for (const para of paragraphs) {
+      const trimmed = para.trim()
+      if (!trimmed) {
+        allLines.push([])
+        continue
+      }
+
+      const rawSegments = parseBoldSegments(trimmed)
+      const tokens: FormattedSegment[] = []
+      for (const seg of rawSegments) {
+        const parts = seg.text.split(/(\s+)/)
+        for (const part of parts) {
+          if (part) tokens.push({ text: part, bold: seg.bold })
+        }
+      }
+
+      let currentLine: FormattedSegment[] = []
+      let currentWidth = 0
+
+      for (const token of tokens) {
+        const isSpace = /^\s+$/.test(token.text)
+        if (isSpace && currentLine.length === 0) continue
+
+        ctx.font = token.bold ? boldFont : regularFont
+        const tokenWidth = ctx.measureText(token.text).width
+
+        if (
+          !isSpace &&
+          currentLine.length > 0 &&
+          currentWidth + tokenWidth > maxWidth
+        ) {
+          while (
+            currentLine.length > 0 &&
+            /^\s+$/.test(currentLine[currentLine.length - 1].text)
+          ) {
+            currentLine.pop()
+          }
+          if (currentLine.length > 0) allLines.push(currentLine)
+          currentLine = [token]
+          currentWidth = tokenWidth
+        } else {
+          currentLine.push(token)
+          currentWidth += tokenWidth
+        }
+      }
+
+      while (
+        currentLine.length > 0 &&
+        /^\s+$/.test(currentLine[currentLine.length - 1].text)
+      ) {
+        currentLine.pop()
+      }
+      if (currentLine.length > 0) allLines.push(currentLine)
+    }
+
+    return allLines
+  }
+
+  function drawFormattedLine(
+    tokens: FormattedSegment[],
+    startX: number,
+    lineY: number,
+    regularFont: string,
+    boldFont: string,
+  ) {
+    let cursorX = startX
+    for (const token of tokens) {
+      ctx.font = token.bold ? boldFont : regularFont
+      ctx.fillStyle = token.bold ? COLORS.slateDark : COLORS.slateBody
+      ctx.fillText(token.text, cursorX, lineY)
+      cursorX += ctx.measureText(token.text).width
+    }
+  }
+
   function drawBullet(text: string) {
-    ctx.font = `400 ${bodySize}px ${bodyFontFamily}`
+    const regularFont = `400 ${bodySize}px ${bodyFontFamily}`
+    const boldFont = `600 ${bodySize}px ${bodyFontFamily}`
     const indent = 30
-    const lines = wrapTextLines(ctx, text, contentWidth - indent)
+    const lines = wrapFormattedLines(
+      text,
+      contentWidth - indent,
+      regularFont,
+      boldFont,
+    )
     for (let i = 0; i < lines.length; i += 1) {
       if (!dryRun) {
         if (i === 0) {
+          ctx.font = regularFont
           ctx.fillStyle = isModern ? COLORS.indigo : COLORS.slateBody
           ctx.fillText('•', marginX + 6, y)
         }
-        ctx.fillStyle = COLORS.slateBody
-        ctx.fillText(lines[i], marginX + indent, y)
+        drawFormattedLine(lines[i], marginX + indent, y, regularFont, boldFont)
       }
       y += bodyLineHeight - 2
     }
@@ -294,11 +384,18 @@ function renderResumePass(
   // 2. Summary
   if (resume.summary.trim()) {
     drawSectionHeading('Summary')
-    ctx.font = `400 ${bodySize}px ${bodyFontFamily}`
-    ctx.fillStyle = COLORS.slateBody
-    const lines = wrapTextLines(ctx, resume.summary.trim(), contentWidth)
+    const regularFont = `400 ${bodySize}px ${bodyFontFamily}`
+    const boldFont = `600 ${bodySize}px ${bodyFontFamily}`
+    const lines = wrapFormattedLines(
+      resume.summary.trim(),
+      contentWidth,
+      regularFont,
+      boldFont,
+    )
     for (const line of lines) {
-      if (!dryRun) ctx.fillText(line, marginX, y)
+      if (!dryRun) {
+        drawFormattedLine(line, marginX, y, regularFont, boldFont)
+      }
       y += bodyLineHeight
     }
   }

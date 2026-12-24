@@ -36,8 +36,25 @@ def sanitize_pdf_filename(
     return f"{cleaned[:80]}.pdf"
 
 
+_BOLD_MD_RE = re.compile(r"\*\*([^\n]+?)\*\*")
+
+
 def _xml(text: Any) -> str:
     return escape(str(text or ""), quote=False)
+
+
+def _rich_xml(text: Any) -> str:
+    """Escape XML safely and convert **bold** markers to ReportLab <b> tags."""
+    escaped = escape(str(text or ""), quote=False)
+
+    def _replace_bold(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if not inner.strip():
+            return ""
+        return f"<b>{inner}</b>"
+
+    formatted = _BOLD_MD_RE.sub(_replace_bold, escaped)
+    return formatted.replace("**", "").replace("\n", "<br/>")
 
 
 def has_exportable_content(resume_json: dict[str, Any] | None) -> bool:
@@ -287,7 +304,7 @@ def generate_ats_pdf(
     # 2. Summary
     if resume["summary"]:
         add_section_heading("Summary")
-        story.append(Paragraph(_xml(resume["summary"]), style_body))
+        story.append(Paragraph(_rich_xml(resume["summary"]), style_body))
 
     # 3. Technical Skills
     skills = [
@@ -340,7 +357,7 @@ def generate_ats_pdf(
                 if str(b.get("entryId") or "") == entry_id and b.get("text"):
                     story.append(
                         Paragraph(
-                            _xml(b["text"]),
+                            _rich_xml(b["text"]),
                             style_bullet,
                             bulletText="\u2022",
                         )
@@ -366,7 +383,7 @@ def generate_ats_pdf(
                 if str(b.get("entryId") or "") == entry_id and b.get("text"):
                     story.append(
                         Paragraph(
-                            _xml(b["text"]),
+                            _rich_xml(b["text"]),
                             style_bullet,
                             bulletText="\u2022",
                         )

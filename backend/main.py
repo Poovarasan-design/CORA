@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -34,7 +35,14 @@ from graph.state import (  # noqa: E402
     ResumeTemplate,
     trim_messages,
 )
-from graph.workflow import build_cora_graph  # noqa: E402
+from graph.workflow import (  # noqa: E402
+    build_cora_graph,
+    job_researcher_node,
+    router_node,
+    stream_chat_reply,
+    synthesize_node,
+    template_node,
+)
 from services.auth import get_optional_user  # noqa: E402
 from services.cache import get_cached_json, set_cached_json  # noqa: E402
 from services.job_researcher import (  # noqa: E402
@@ -44,8 +52,11 @@ from services.job_researcher import (  # noqa: E402
     JobTypeFilter,
     WorkModeFilter,
     build_jobs_cache_key,
+    get_memory_cached_jobs,
     has_job_research_context,
+    is_specific_city_query,
     research_jobs,
+    set_memory_cached_jobs,
 )
 from services.llm import LLMServiceError  # noqa: E402
 from services.pdf_exporter import (  # noqa: E402
@@ -166,6 +177,7 @@ class ResearchJobsResponse(BaseModel):
 
     jobs: list[JobOpportunity]
     cached: bool = False
+    exact_location: str | None = None
 
 
 @asynccontextmanager
@@ -289,6 +301,154 @@ async def chat_endpoint(
             or result.get("next_action") == "change_template"
             else None
         ),
+    )
+
+
+@app.post("/api/v1/chat/stream", tags=["Chat"])
+@limiter.limit("20/minute")
+async def chat_stream_endpoint(
+    payload: ChatRequest,
+    request: Request,
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> StreamingResponse:
+    """Stream SSE deltas for conversational turns and emit final structured ChatResponse."""
+    cora_graph = getattr(request.app.state, "cora_graph", None)
+    if cora_graph is None:
+        raise HTTPException(
+            status_code=503,
+            detail="CORA workflow is still initializing. Please try again.",
+        )
+
+    trimmed = trim_messages(
+        [msg.model_dump() for msg in payload.messages],
+        limit=10,
+    )
+    if not trimmed:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one non-empty message is required.",
+        )
+
+    initial_state: dict[str, Any] = {
+        "messages": trimmed,
+        "resume_json": payload.resume_json,
+        "verified_facts": payload.verified_facts,
+        "updated_section": None,
+        "next_action": "chat",
+        "reply": "",
+        "jobs": [],
+        "pending_action": None,
+        "target_location": (payload.target_location or "").strip() or None,
+        "target_role": None,
+        "should_chain_jobs": False,
+        "template": payload.template,
+        "template_changed": False,
+    }
+
+    async def event_generator():
+        try:
+            route = await router_node(initial_state)  # type: ignore[arg-type]
+            next_action = route.get("next_action", "chat")
+
+            if next_action == "chat":
+                chunks: list[str] = []
+                try:
+                    async for delta in stream_chat_reply(
+                        messages=trimmed,
+                        resume_json=payload.resume_json,
+                        verified_facts=payload.verified_facts,
+                    ):
+                        chunks.append(delta)
+                        yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
+                except LLMServiceError:
+                    fallback = (
+                        "I'm ready when you are — share your **target role**, paste a project to sharpen, "
+                        "or open **Jobs** to explore matching roles."
+                    )
+                    chunks = [fallback]
+                    yield f"data: {json.dumps({'type': 'delta', 'text': fallback})}\n\n"
+
+                final_payload = ChatResponse(
+                    reply="".join(chunks),
+                    resume_json=dict(payload.resume_json),
+                    verified_facts=list(payload.verified_facts),
+                    updated_section=None,
+                    action_taken="chat",
+                    jobs=[],
+                    target_location=route.get("target_location"),
+                    template=None,
+                ).model_dump()
+                yield f"data: {json.dumps({'type': 'done', **final_payload})}\n\n"
+                return
+
+            status_map = {
+                "lock_fact": "Updating your resume...",
+                "edit_resume": "Polishing wording...",
+                "job_researcher": "Searching exact-location openings...",
+                "change_template": "Switching template...",
+            }
+            yield f"data: {json.dumps({'type': 'status', 'label': status_map.get(next_action, 'Working...')})}\n\n"
+
+            merged_state: dict[str, Any] = {**initial_state, **route}
+            if next_action in ("lock_fact", "edit_resume"):
+                update = await synthesize_node(merged_state)  # type: ignore[arg-type]
+                merged_state = {**merged_state, **update}
+                if merged_state.get("should_chain_jobs"):
+                    yield f"data: {json.dumps({'type': 'status', 'label': 'Searching exact-location openings...'})}\n\n"
+                    jobs_update = await job_researcher_node(merged_state)  # type: ignore[arg-type]
+                    merged_state = {**merged_state, **jobs_update}
+            elif next_action == "job_researcher":
+                update = await job_researcher_node(merged_state)  # type: ignore[arg-type]
+                merged_state = {**merged_state, **update}
+            elif next_action == "change_template":
+                update = await template_node(merged_state)  # type: ignore[arg-type]
+                merged_state = {**merged_state, **update}
+            result = merged_state
+            raw_jobs = result.get("jobs") or []
+            validated_jobs: list[JobOpportunity] = []
+            if isinstance(raw_jobs, list):
+                for job in raw_jobs:
+                    if not isinstance(job, dict):
+                        continue
+                    try:
+                        validated_jobs.append(JobOpportunity(**job))
+                    except Exception:
+                        continue
+
+            final_payload = ChatResponse(
+                reply=str(result.get("reply") or ""),
+                resume_json=dict(result.get("resume_json") or payload.resume_json),
+                verified_facts=list(
+                    result.get("verified_facts") or payload.verified_facts
+                ),
+                updated_section=result.get("updated_section"),
+                action_taken=result.get("next_action", "chat"),
+                jobs=validated_jobs,
+                target_location=(
+                    str(result.get("target_location")).strip() or None
+                    if result.get("target_location") is not None
+                    else None
+                ),
+                template=(
+                    result.get("template")
+                    if result.get("template_changed")
+                    or result.get("next_action") == "change_template"
+                    else None
+                ),
+            ).model_dump()
+            yield f"data: {json.dumps({'type': 'done', **final_payload})}\n\n"
+        except Exception as exc:
+            logger.error("Chat stream failed", error_type=type(exc).__name__)
+            yield f"data: {json.dumps({'type': 'error', 'detail': 'Unable to process chat request right now.'})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -423,19 +583,35 @@ async def research_jobs_endpoint(
         job_type=payload.job_type,
     )
     key_prefix = cache_key[:26]
+    exact_loc = (
+        payload.location.split(",")[0].strip()
+        if payload.location and payload.work_mode != "remote" and is_specific_city_query(payload.location)
+        else None
+    )
+
+    mem_cached = get_memory_cached_jobs(cache_key)
+    if mem_cached is not None:
+        logger.info(f"[CACHE] research-jobs MEM-HIT key={key_prefix}")
+        return ResearchJobsResponse(
+            jobs=[JobOpportunity(**job) for job in mem_cached],
+            cached=True,
+            exact_location=exact_loc,
+        )
+
     headline = str(payload.resume_json.get("headline") or "")
     cached_jobs = await asyncio.to_thread(get_cached_json, cache_key)
-    if isinstance(cached_jobs, list) and cached_jobs:
+    if isinstance(cached_jobs, list):
         try:
             validated = [JobOpportunity(**job) for job in cached_jobs]
+            set_memory_cached_jobs(cache_key, cached_jobs)
             logger.info(
-                f"[CACHE] research-jobs HIT key={key_prefix} location={payload.location!r} "
-                f"role={payload.role!r} tiers={payload.company_types!r} work_mode={payload.work_mode!r} "
-                f"exp={payload.experience_level!r} job_type={payload.job_type!r} headline={headline!r}"
+                f"[CACHE] research-jobs REDIS-HIT key={key_prefix} location={payload.location!r} "
+                f"role={payload.role!r} headline={headline!r}"
             )
             return ResearchJobsResponse(
                 jobs=validated,
                 cached=True,
+                exact_location=exact_loc,
             )
         except Exception:
             logger.warning(
@@ -458,10 +634,12 @@ async def research_jobs_endpoint(
             experience_level=payload.experience_level,
             job_type=payload.job_type,
         )
-        await asyncio.to_thread(set_cached_json, cache_key, jobs, 3600)
+        set_memory_cached_jobs(cache_key, jobs)
+        await asyncio.to_thread(set_cached_json, cache_key, jobs, 1800)
         return ResearchJobsResponse(
             jobs=[JobOpportunity(**job) for job in jobs],
             cached=False,
+            exact_location=exact_loc,
         )
     except JobResearchError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import { DownloadMenu } from './DownloadMenu'
+import { renderFormattedText } from '../lib/formatResumeText'
 import type {
   CompanyTier,
   ExperienceLevelFilter,
@@ -374,6 +375,7 @@ interface EditableTextProps {
   className?: string
   singleLine?: boolean
   editable?: boolean
+  richText?: boolean
   onCommit: (nextValue: string) => void
 }
 
@@ -384,8 +386,27 @@ function EditableText({
   className = '',
   singleLine = true,
   editable = true,
+  richText = false,
   onCommit,
 }: EditableTextProps) {
+  const [isEditing, setIsEditing] = useState(false)
+  const editRef = useRef<HTMLSpanElement>(null)
+
+  useEffect(() => {
+    if (!richText || !isEditing) return
+    const el = editRef.current
+    if (!el) return
+    el.focus()
+    const selection = window.getSelection()
+    if (selection) {
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      range.collapse(false)
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
+  }, [richText, isEditing])
+
   function commitFromElement(el: HTMLSpanElement) {
     const raw = (el.textContent ?? '').replace(/\u00a0/g, ' ')
     const normalized = singleLine
@@ -402,14 +423,45 @@ function EditableText({
   if (!editable) {
     return (
       <span className={className || undefined}>
-        {value || placeholder || ''}
+        {value
+          ? richText
+            ? renderFormattedText(value)
+            : value
+          : placeholder || ''}
+      </span>
+    )
+  }
+
+  if (richText && !isEditing) {
+    return (
+      <span
+        role="textbox"
+        tabIndex={0}
+        aria-label={ariaLabel}
+        aria-multiline={!singleLine}
+        onClick={() => setIsEditing(true)}
+        onFocus={() => setIsEditing(true)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            setIsEditing(true)
+          }
+        }}
+        className={`inline-block min-w-[2ch] cursor-text rounded-sm px-0.5 -mx-0.5 transition-colors hover:bg-slate-100/80 focus:bg-indigo-50/40 focus:ring-1 focus:ring-indigo-300/70 focus:outline-none print:m-0 print:bg-transparent print:p-0 print:ring-0 ${className}`}
+      >
+        {value ? (
+          renderFormattedText(value)
+        ) : (
+          <span className="no-print text-slate-300">{placeholder || ''}</span>
+        )}
       </span>
     )
   }
 
   return (
     <span
-      key={value}
+      ref={richText ? editRef : undefined}
+      key={richText ? 'rich-edit' : value}
       contentEditable
       suppressContentEditableWarning
       role="textbox"
@@ -427,7 +479,10 @@ function EditableText({
           event.currentTarget.blur()
         }
       }}
-      onBlur={(event) => commitFromElement(event.currentTarget)}
+      onBlur={(event) => {
+        commitFromElement(event.currentTarget)
+        if (richText) setIsEditing(false)
+      }}
       className={`inline-block min-w-[2ch] cursor-text rounded-sm px-0.5 -mx-0.5 transition-colors hover:bg-slate-100/80 focus:bg-indigo-50/40 focus:ring-1 focus:ring-indigo-300/70 focus:outline-none empty:before:pointer-events-none empty:before:text-slate-300 empty:before:content-[attr(data-placeholder)] print:m-0 print:bg-transparent print:p-0 print:ring-0 ${className}`}
     >
       {value}
@@ -451,12 +506,15 @@ interface ResumeBuilderPaneProps {
   jobs?: JobOpportunity[]
   isResearchingJobs?: boolean
   hasSearchedJobs?: boolean
+  exactSearchedLocation?: string | null
   jobsError?: string | null
   jobLocation?: string
   jobFilters?: JobSearchFilters
   onChangeJobLocation?: (value: string) => void
   onChangeJobFilters?: (next: JobSearchFilters) => void
   onResetJobFilters?: () => void
+  onSwitchToRemote?: () => void
+  onBroadenJobSearch?: () => void
   onFindMatchingJobs?: () => void
   onTailorJob?: (job: JobOpportunity) => void
   template?: ResumeTemplateId
@@ -479,12 +537,15 @@ export function ResumeBuilderPane({
   jobs = [],
   isResearchingJobs = false,
   hasSearchedJobs = false,
+  exactSearchedLocation = null,
   jobsError = null,
   jobLocation = '',
   jobFilters = DEFAULT_JOB_FILTERS,
   onChangeJobLocation,
   onChangeJobFilters,
   onResetJobFilters,
+  onSwitchToRemote,
+  onBroadenJobSearch,
   onFindMatchingJobs,
   onTailorJob,
   template = 'classic',
@@ -957,6 +1018,7 @@ export function ResumeBuilderPane({
                   ariaLabel="Professional summary"
                   singleLine={false}
                   editable={canEdit}
+                  richText
                   className="w-full"
                   onCommit={(val) => updateResumeField('summary', val)}
                 />
@@ -1181,6 +1243,7 @@ export function ResumeBuilderPane({
                                 ariaLabel={`Experience bullet for ${exp.title}`}
                                 singleLine={false}
                                 editable={Boolean(onBulletChange)}
+                                richText
                                 className="w-full"
                                 onCommit={(val) => onBulletChange?.(b.id, val)}
                               />
@@ -1294,6 +1357,7 @@ export function ResumeBuilderPane({
                                 ariaLabel={`Project bullet for ${proj.title}`}
                                 singleLine={false}
                                 editable={Boolean(onBulletChange)}
+                                richText
                                 className="w-full"
                                 onCommit={(val) => onBulletChange?.(b.id, val)}
                               />
@@ -1688,26 +1752,52 @@ export function ResumeBuilderPane({
                   ))}
                 </div>
               ) : jobs.length === 0 ? (
-                <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-white px-6 py-10 text-center">
-                  <p className="text-xs font-medium text-slate-700">
+                <div className="cora-panel-in flex min-h-[220px] flex-col items-center justify-center rounded-md border border-slate-200/90 bg-white px-6 py-10 text-center">
+                  <p className="text-xs font-semibold text-slate-800">
                     {hasSearchedJobs
-                      ? 'No jobs matched those filters'
+                      ? exactSearchedLocation
+                        ? `No verified openings found in ${exactSearchedLocation} right now.`
+                        : 'No jobs matched those filters right now.'
                       : 'Ready to match roles against your resume'}
                   </p>
-                  <p className="mt-1 max-w-xs text-xs text-slate-400">
+                  <p className="mt-1 max-w-xs text-xs leading-relaxed text-slate-500">
                     {hasSearchedJobs
-                      ? 'Try broadening your company tiers, work mode, or location and search again.'
-                      : 'Enter any city worldwide (or Remote), adjust filters, and click “Find Matching Jobs” to see Tier-1, Tier-2, Tier-3, and Startup roles.'}
+                      ? exactSearchedLocation
+                        ? 'CORA only returns roles verified for that exact city. Switch to Remote or broaden your search to see more openings.'
+                        : 'Try broadening your company tiers, work mode, or location and search again.'
+                      : 'Enter any city worldwide (or Remote), adjust filters, and click “Find Matching Jobs” to see exact-location roles.'}
                   </p>
-                  {hasSearchedJobs && activeFilterCount > 0 && onResetJobFilters && (
-                    <button
-                      type="button"
-                      onClick={onResetJobFilters}
-                      className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
-                    >
-                      <RotateCcw className="size-3" aria-hidden="true" />
-                      <span>Reset filters</span>
-                    </button>
+                  {hasSearchedJobs && (
+                    <div className="mt-3.5 flex flex-wrap items-center justify-center gap-2">
+                      {onSwitchToRemote && (
+                        <button
+                          type="button"
+                          onClick={onSwitchToRemote}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-[color,background-color,transform] duration-100 hover:bg-slate-800 active:scale-[0.98]"
+                        >
+                          <span>Switch to Remote</span>
+                        </button>
+                      )}
+                      {onBroadenJobSearch && (
+                        <button
+                          type="button"
+                          onClick={onBroadenJobSearch}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 active:scale-[0.98]"
+                        >
+                          <span>Broaden Search</span>
+                        </button>
+                      )}
+                      {!onBroadenJobSearch && activeFilterCount > 0 && onResetJobFilters && (
+                        <button
+                          type="button"
+                          onClick={onResetJobFilters}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 active:scale-[0.98]"
+                        >
+                          <RotateCcw className="size-3" aria-hidden="true" />
+                          <span>Reset filters</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1733,7 +1823,8 @@ export function ResumeBuilderPane({
                     return (
                       <article
                         key={`${job.title}-${job.company}-${idx}`}
-                        className="rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-slate-300 hover:shadow-[0_4px_14px_rgba(15,23,42,0.06)] motion-reduce:transition-none"
+                        style={{ animationDelay: `${Math.min(idx * 35, 180)}ms` }}
+                        className="cora-card-in rounded-md border border-slate-200/90 bg-white p-4 transition-[border-color,background-color] duration-150 hover:border-slate-300 motion-reduce:transition-none"
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -1838,7 +1929,7 @@ export function ResumeBuilderPane({
                             <button
                               type="button"
                               onClick={() => onTailorJob(job)}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
                             >
                               <Sparkles
                                 className="size-3 text-indigo-500"

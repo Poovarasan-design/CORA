@@ -104,6 +104,8 @@ interface ChatApiResponse {
 
 interface ResearchJobsApiResponse {
   jobs: JobOpportunity[]
+  cached?: boolean
+  exact_location?: string | null
 }
 
 interface ParsePdfApiResponse {
@@ -426,6 +428,9 @@ export function App() {
   const [jobs, setJobs] = useState<JobOpportunity[]>([])
   const [isResearchingJobs, setIsResearchingJobs] = useState(false)
   const [hasSearchedJobs, setHasSearchedJobs] = useState(false)
+  const [exactSearchedLocation, setExactSearchedLocation] = useState<
+    string | null
+  >(null)
   const [jobsError, setJobsError] = useState<string | null>(null)
   const [jobLocation, setJobLocation] = useState('')
   const [jobFilters, setJobFilters] =
@@ -622,6 +627,7 @@ export function App() {
         setJobs([])
         setIsResearchingJobs(false)
         setHasSearchedJobs(false)
+        setExactSearchedLocation(null)
         setJobsError(null)
         setJobLocation('')
         setJobFilters(DEFAULT_JOB_FILTERS)
@@ -1012,6 +1018,7 @@ export function App() {
     setJobs([])
     setIsResearchingJobs(false)
     setHasSearchedJobs(false)
+    setExactSearchedLocation(null)
     setJobsError(null)
     setJobLocation('')
     setJobFilters(DEFAULT_JOB_FILTERS)
@@ -1221,8 +1228,13 @@ export function App() {
     }))
   }
 
-  async function handleResearchJobs() {
+  async function handleResearchJobs(overrides?: {
+    location?: string
+    filters?: JobSearchFilters
+  }) {
     if (isResearchingJobs) return
+    const nextLocation = (overrides?.location ?? jobLocation).trim()
+    const nextFilters = overrides?.filters ?? jobFilters
     setJobsError(null)
     setIsResearchingJobs(true)
 
@@ -1236,12 +1248,12 @@ export function App() {
             ...liveResumeData.resume,
             bullets: liveResumeData.bullets,
           },
-          location: jobLocation.trim() || undefined,
-          role: jobFilters.role.trim() || undefined,
-          company_types: jobFilters.companyTypes,
-          work_mode: jobFilters.workMode,
-          experience_level: jobFilters.experienceLevel,
-          job_type: jobFilters.jobType,
+          location: nextLocation || undefined,
+          role: nextFilters.role.trim() || undefined,
+          company_types: nextFilters.companyTypes,
+          work_mode: nextFilters.workMode,
+          experience_level: nextFilters.experienceLevel,
+          job_type: nextFilters.jobType,
         }),
       })
 
@@ -1260,6 +1272,7 @@ export function App() {
       const data = (await response.json()) as ResearchJobsApiResponse
       const nextJobs = Array.isArray(data.jobs) ? data.jobs : []
       setJobs(nextJobs)
+      setExactSearchedLocation(data.exact_location ?? null)
       setHasSearchedJobs(true)
       setActiveTab('jobs')
     } catch {
@@ -1269,6 +1282,26 @@ export function App() {
     } finally {
       setIsResearchingJobs(false)
     }
+  }
+
+  function handleSwitchToRemote() {
+    const nextFilters: JobSearchFilters = { ...jobFilters, workMode: 'remote' }
+    setJobLocation('Remote')
+    setJobFilters(nextFilters)
+    void handleResearchJobs({ location: 'Remote', filters: nextFilters })
+  }
+
+  function handleBroadenJobSearch() {
+    const nextFilters: JobSearchFilters = {
+      ...jobFilters,
+      companyTypes: [],
+      workMode: 'all',
+      experienceLevel: 'all',
+      jobType: 'all',
+    }
+    setJobLocation('')
+    setJobFilters(nextFilters)
+    void handleResearchJobs({ location: '', filters: nextFilters })
   }
 
   function handleTailorJob(job: JobOpportunity) {
@@ -1400,7 +1433,7 @@ export function App() {
     try {
       const authHeaders = await getAuthHeaders()
       if (controller.signal.aborted) return
-      const response = await fetch(`${API_BASE_URL}/api/v1/chat`, {
+      const response = await fetch(`${API_BASE_URL}/api/v1/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         signal: controller.signal,
@@ -1424,7 +1457,65 @@ export function App() {
         throw new Error(`HTTP ${response.status}`)
       }
 
-      const data = (await response.json()) as ChatApiResponse
+      let data: ChatApiResponse | null = null
+      const contentType = response.headers.get('content-type') || ''
+      if (contentType.includes('text/event-stream') && response.body) {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let streamedText = ''
+        const streamMsgId = `assistant-${Date.now() + 1}`
+        let insertedStreamMsg = false
+
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const events = buffer.split('\n\n')
+          buffer = events.pop() ?? ''
+
+          for (const rawEvent of events) {
+            const dataLine = rawEvent
+              .split('\n')
+              .find((line) => line.startsWith('data:'))
+            if (!dataLine) continue
+            const jsonText = dataLine.slice(5).trim()
+            if (!jsonText) continue
+            const parsed = JSON.parse(jsonText) as Record<string, unknown>
+
+            if (parsed.type === 'status' && typeof parsed.label === 'string') {
+              setDraftingLabel(parsed.label)
+            } else if (
+              parsed.type === 'delta' &&
+              typeof parsed.text === 'string'
+            ) {
+              streamedText += parsed.text
+              if (!insertedStreamMsg) {
+                insertedStreamMsg = true
+                setIsDrafting(false)
+              }
+              setMessages([
+                ...pendingMessages,
+                {
+                  id: streamMsgId,
+                  role: 'assistant',
+                  content: streamedText,
+                },
+              ])
+            } else if (parsed.type === 'error') {
+              throw new Error(String(parsed.detail || 'Stream error'))
+            } else if (parsed.type === 'done') {
+              data = parsed as unknown as ChatApiResponse
+            }
+          }
+        }
+      } else {
+        data = (await response.json()) as ChatApiResponse
+      }
+
+      if (!data) {
+        throw new Error('Empty stream response')
+      }
       const nextResumeData = normalizeBackendResume(
         data.resume_json,
         snapshotResumeData,
@@ -1519,8 +1610,13 @@ export function App() {
           prev.role === parsedHeadline ? prev : { ...prev, role: parsedHeadline },
         )
       }
-      if (Array.isArray(data.jobs) && data.jobs.length > 0) {
-        setJobs(data.jobs)
+      if (
+        data.action_taken === 'job_researcher' ||
+        (Array.isArray(data.jobs) && data.jobs.length > 0)
+      ) {
+        const nextChatJobs = Array.isArray(data.jobs) ? data.jobs : []
+        setJobs(nextChatJobs)
+        setExactSearchedLocation(returnedLocation || sentJobLocation || null)
         setHasSearchedJobs(true)
         setActiveTab('jobs')
       }
@@ -1548,6 +1644,7 @@ export function App() {
       if (requestAbortRef.current === controller) {
         requestAbortRef.current = null
         setIsDrafting(false)
+        setDraftingLabel('Drafting')
       }
     }
   }
@@ -2185,12 +2282,15 @@ export function App() {
               jobs={jobs}
               isResearchingJobs={isResearchingJobs}
               hasSearchedJobs={hasSearchedJobs}
+              exactSearchedLocation={exactSearchedLocation}
               jobsError={jobsError}
               jobLocation={jobLocation}
               jobFilters={jobFilters}
               onChangeJobLocation={setJobLocation}
               onChangeJobFilters={handleChangeJobFilters}
               onResetJobFilters={handleResetJobFilters}
+              onSwitchToRemote={handleSwitchToRemote}
+              onBroadenJobSearch={handleBroadenJobSearch}
               onFindMatchingJobs={() => void handleResearchJobs()}
               onTailorJob={handleTailorJob}
               template={template}

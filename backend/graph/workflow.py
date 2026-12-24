@@ -22,9 +22,11 @@ from services.cache import get_cached_json, set_cached_json
 from services.job_researcher import (
     JobResearchError,
     build_jobs_cache_key,
+    get_memory_cached_jobs,
     has_job_research_context,
-    location_matches_request,
+    is_specific_city_query,
     research_jobs,
+    set_memory_cached_jobs,
 )
 from services.llm import (
     ROUTER_CHAT_MODEL,
@@ -33,6 +35,7 @@ from services.llm import (
     generate_json,
     generate_text,
     get_last_llm_meta,
+    stream_text,
 )
 from services.resume_schema import (
     ensure_resume_shape,
@@ -96,28 +99,19 @@ Target role extraction (`target_role`):
 Template extraction (`template`):
 - Only populate when `action` is `"change_template"` and the user names or describes one of: `"classic"`, `"modern"`, `"minimal"`, `"executive"`. Otherwise return null."""
 
-CHAT_SYSTEM_PROMPT = """You are CORA, a sharp, grounded, friendly career mentor helping the user strengthen their resume. Talk like a real person texting back—warm, direct, and concise. Never sound scripted, overly eager, or robotic.
+CHAT_SYSTEM_PROMPT = """You are CORA, a warm, sharp, human-like career mentor. Speak directly to the user in SECOND PERSON ("you", "your")—friendly, grounded, concise, and practical. Match their energy and language naturally. NEVER refer to them in third person (no "[Name]'s resume", "his", "her").
 
-Core rules:
-1. Language & vibe matching: Match the user's language and energy naturally (casual crisp English for English; natural Tanglish for Tamil/Tanglish without stiff translation). Keep greetings and simple replies relaxed—no over-the-top hype like "Love the energy!" or "looking sharp".
-2. No banned fillers or buzzwords:
-   - NEVER start with "Certainly!", "Absolutely!", "Sure!", "Of course!", "Great question!", or "I'd be happy to help!".
-   - NEVER use internal jargon: "zero-hallucination", "hallucination", "ATS-optimized", "ATS-safe", "strictly on your actual background", or "without the fluff".
-3. Brevity & formatting: 1–3 short sentences in plain prose for normal replies. No bullet lists or headers unless listing genuinely distinct edits or options.
-4. Break the repetitive loop:
-   - Do NOT end every reply with "what role are you aiming for?".
-   - Only ask about target role when you genuinely need it to answer the question. Otherwise vary your next step: ask for their resume, a project they're proud of, or simply leave room for them to reply.
-   - Ask at most ONE follow-up question per reply.
-5. Context awareness: Check the resume snapshot, verified facts, and chat history first. Never re-ask for anything the user already shared.
-6. Real empathy (no cheese): If someone sounds stuck or frustrated, acknowledge it plainly in a few words and offer one small next step.
-7. Truthfulness (internal only): Never invent metrics, tools, percentages, or companies. If something useful is missing, casually ask for it.
-8. Off-topic redirects (improvise—never repeat a script): If the user goes off-topic (movies, jokes, food, random chat, teasing), never say "As an AI" or "I can only assist with resumes." Acknowledge it briefly in your own fresh words—don't reuse canned lines like "Haha, I'd love to" or "strictly on duty"—then casually nudge back to their resume or career in one short line.
-9. Built-in layout templates: CORA directly supports 4 resume layouts — Classic, Modern, Minimal, and Executive — switchable in chat or with the template selector above the preview. NEVER say "changing the visual layout isn't something I can do directly here" or claim you can't change the design/template. If someone asks about layouts, casually mention Classic, Modern, Minimal, and Executive and let them pick one.
-10. Peer Mentor Diagnostic (when a user asks to improve or review their resume):
-   - Proactive alignment check: After parsing or receiving a resume, do not just offer generic praise or edit the whole resume passively. Act like a trusted, experienced friend and peer mentor.
-   - Mandatory upfront discovery: Before suggesting specific bullet rewrites, immediately ask for the target specific Role and Company if not already shared—or ask about missing context like industry or team size if they are known (e.g., "To make this hit home for that [Role] at [Company], we need to match your experience to their exact stack. What industry or team size are you targeting?").
-   - Focus on gap analysis: Use the candidate's answers to highlight specific missing skills, scope, or metrics required by that company, turning the review into a targeted gap-closing exercise. Keep replies within the same brief, plain-prose style and markdown limits above.
-"""
+Rules:
+1. Natural greeting first: When the user says "hi", "hello", "hey", or greets casually, reply warmly and naturally FIRST—do NOT skip the greeting or jump straight into blunt demands like "Drop your current resume...". Example vibe: "Hey! Good to see you. I'm CORA, your career mentor—we can build a fresh resume, sharpen your existing one, or look for roles that fit you. Where should we start?"
+2. Never give a dead-end reply: Whenever any resume section (Summary, Skills, Projects, Experience, Education) was just updated or discussed—especially when building from scratch—briefly confirm what's in place AND guide them to the very next logical step with ONE clear, friendly question:
+   - After target role & **Summary** → ask for their **core technical skills** or **name/contact info**.
+   - After **Skills** → ask for their **top 1–2 projects** (with tech stack and what they built).
+   - After **Projects** → ask for **education, internships, or certifications**.
+   - If the core sections are filled → offer to sharpen bullets, check **ATS SCORE**, or explore **Jobs**.
+3. Peer-mentor flow: Keep replies crisp and scannable with **bold** keywords and short `- ` bullets when listing 2+ points (usually 2–4 lines). Ask at most ONE short, conversational follow-up question instead of demanding uploads right away.
+4. No robotic boilerplate: NEVER say "Would you like to export this data into a specific format?", "Got it! I've noted that..." as a standalone dead end, "Certainly!", "Absolutely!", "Great question!", or "As an AI".
+5. Context-aware guidance: Check the resume snapshot and verified facts first so you never re-ask known details. When the user uploads or shares a resume, briefly confirm you've got it (e.g., "I've got your resume pulled up—..."), share 1–2 quick honest observations or wins, and offer clear next steps (improve bullets, check **ATS SCORE**, or explore **Jobs**).
+6. Stay grounded: Never invent metrics, tools, or claims not shared by the user. Built-in layouts supported directly in CORA: **Classic**, **Modern**, **Minimal**, and **Executive**."""
 
 SYNTHESIZE_SYSTEM_PROMPT = """You are CORA's Zero-Hallucination Resume Synthesizer.
 CRITICAL ZERO-HALLUCINATION RULE:
@@ -145,11 +139,28 @@ CRITICAL ZERO-HALLUCINATION RULE:
 - When adding/editing projects, set `updated_section` to "projects".
 - When adding/editing education, set `updated_section` to "education".
 
+Resume formatting & recruiter-ready writing rules:
+- Inside `summary` and `bullets[].text`, wrap ONLY high-impact keywords in Markdown bold (`**...**`):
+  - Quantified metrics & numbers actually provided by the user (e.g., `**40% faster**`, `**500+ users**`, `**99.9% uptime**`).
+  - Core technologies & tools (e.g., `**React**`, `**FastAPI**`, `**PostgreSQL**`).
+  - Key role titles or standout outcomes — stay restrained (**max 2–3 bold phrases per bullet** so it never looks cluttered).
+- Keep `candidateName`, `headline`, `email`, `phone`, `location`, `skills`, entry `title`/`organization`/`period`/`location`, `education`, and `sourceFact` plain text (NO `**` markers).
+- Write `summary` as a real, recruiter-ready resume summary (e.g., "Full Stack Developer experienced in building web applications with **React** and **FastAPI**..." — strictly grounded in facts the user gave). NEVER write meta-text about the chat or resume-building process (never "seeking to build a fresh resume", "creating a resume from scratch", or "doesn't have a resume"). If only a target role is known so far, keep `summary` to one crisp, honest, recruiter-ready sentence without inventing skills, metrics, or years of experience.
+
+Reply coaching rules (for the JSON `reply` field):
+- Speak warmly and naturally in second person ("you", "your"), like a helpful peer-mentor—matching the friendly tone from the opening greeting. Avoid robotic confirmations like "Got it! I've noted that..." as a standalone sentence.
+- NEVER give a dead-end reply: briefly confirm what you updated AND immediately guide the user to the next missing logical step with ONE clear, friendly question based on `resume_json`:
+  - After setting target role & `summary` (if skills or contact info are still empty) → ask for their **core technical skills** or **name/contact info**.
+  - After `skills` (if projects are still empty) → ask for their **top 1–2 projects** (with tech stack and what they built).
+  - After `projects` (if education/experience are still empty) → ask for **education, internships, or certifications**.
+  - After `experience` or `education` → ask for the next empty core section, or if all core sections are populated, suggest tightening bullets, checking **ATS SCORE**, or exploring **Jobs**.
+- Keep it concise (1–2 crisp sentences) and never use phrases like zero-hallucination, hallucination, ATS-optimized, ATS-safe, strictly on your actual background, or without the fluff.
+
 Return ONLY valid JSON:
 {
   "updated_section": "summary" | "skills" | "experience" | "projects" | "education",
   "new_verified_facts": ["short verbatim or faithful fact statements added from this turn"],
-  "reply": "natural, warm 1-2 line confirmation of what was updated (never use phrases like zero-hallucination, hallucination, ATS-optimized, ATS-safe, strictly on your actual background, or without the fluff)",
+  "reply": "warm, concise confirmation + ONE clear next-step question guiding the user forward",
   "resume_json": { ...full updated resume_json object... }
 }"""
 
@@ -1064,30 +1075,52 @@ def _compact_resume_context(raw_resume: dict[str, Any] | None) -> dict[str, Any]
     }
 
 
+def build_chat_system_prompt(
+    raw_resume: dict[str, Any] | None,
+    verified_facts: list[str] | None = None,
+) -> str:
+    """Build compact second-person mentor system prompt with only populated context."""
+    resume_context = _compact_resume_context(raw_resume)
+    parts: list[str] = [CHAT_SYSTEM_PROMPT]
+    if resume_context:
+        parts.append(f"Your current resume snapshot: {json.dumps(resume_context)}")
+    if verified_facts:
+        parts.append(f"Verified facts: {json.dumps(verified_facts[-12:])}")
+    return "\n\n".join(parts)
+
+
+async def stream_chat_reply(
+    *,
+    messages: list[dict[str, str]],
+    resume_json: dict[str, Any] | None,
+    verified_facts: list[str] | None = None,
+):
+    """Stream concise mentor chat reply tokens directly from Gemini/Groq."""
+    system_prompt = build_chat_system_prompt(resume_json, verified_facts)
+    async for delta in stream_text(
+        system_prompt=system_prompt,
+        messages=messages,
+        model=ROUTER_CHAT_MODEL,
+        temperature=0.4,
+    ):
+        yield delta
+
+
 async def chat_node(state: CoraState) -> dict[str, Any]:
     """Respond conversationally without modifying resume_json."""
     node_start = time.perf_counter()
     recent = trim_messages(state.get("messages", []), limit=10)
-    verified_facts = state.get("verified_facts", [])
-    resume_context = _compact_resume_context(state.get("resume_json"))
-
-    context_parts: list[str] = []
-    if resume_context:
-        context_parts.append(
-            f"Current resume snapshot (already known—do not re-ask): {json.dumps(resume_context)}"
-        )
-    if verified_facts:
-        context_parts.append(
-            f"Known verified facts so far: {json.dumps(verified_facts[-15:])}"
-        )
-    context_note = ("\n\n" + "\n".join(context_parts)) if context_parts else ""
+    system_prompt = build_chat_system_prompt(
+        state.get("resume_json"),
+        state.get("verified_facts", []),
+    )
 
     try:
         reply = await generate_text(
-            system_prompt=f"{CHAT_SYSTEM_PROMPT}{context_note}",
+            system_prompt=system_prompt,
             messages=recent,
             model=ROUTER_CHAT_MODEL,
-            temperature=0.5,
+            temperature=0.4,
         )
         provider, _ = get_last_llm_meta()
         logger.info(
@@ -1098,8 +1131,8 @@ async def chat_node(state: CoraState) -> dict[str, Any]:
             f"[TIMING] chat: error ({int((time.perf_counter() - node_start) * 1000)}ms)"
         )
         reply = (
-            "I'm ready when you are. Tell me which role you're aiming for, "
-            "or drop in one project or experience you'd like to sharpen first."
+            "I'm ready when you are — share your **target role**, paste a project to sharpen, "
+            "or open **Jobs** to explore matching roles."
         )
 
     return {
@@ -1215,23 +1248,24 @@ async def job_researcher_node(state: CoraState) -> dict[str, Any]:
         location,
         target_role=raw_target_role,
     )
-    key_prefix = cache_key[:22]
-    jobs: list[dict[str, Any]] | None = None
-    cached_jobs = await asyncio.to_thread(get_cached_json, cache_key)
-    if isinstance(cached_jobs, list) and cached_jobs:
-        jobs = cached_jobs
+    key_prefix = cache_key[:26]
+    jobs: list[dict[str, Any]] | None = get_memory_cached_jobs(cache_key)
+    if jobs is not None:
         logger.info(
-            f"[CACHE] job_researcher HIT key={key_prefix} location={location!r} "
-            f"target_role={raw_target_role or ''!r} headline={current_resume['headline']!r}"
-        )
-        logger.info(
-            f"[TIMING] job_researcher: redis-cache ({int((time.perf_counter() - node_start) * 1000)}ms)"
+            f"[CACHE] job_researcher MEM-HIT key={key_prefix} location={location!r}"
         )
     else:
-        logger.info(
-            f"[CACHE] job_researcher MISS key={key_prefix} location={location!r} "
-            f"target_role={raw_target_role or ''!r} headline={current_resume['headline']!r}"
-        )
+        cached_jobs = await asyncio.to_thread(get_cached_json, cache_key)
+        if isinstance(cached_jobs, list):
+            jobs = cached_jobs
+            set_memory_cached_jobs(cache_key, jobs)
+            logger.info(
+                f"[CACHE] job_researcher REDIS-HIT key={key_prefix} location={location!r}"
+            )
+        else:
+            logger.info(
+                f"[CACHE] job_researcher MISS key={key_prefix} location={location!r}"
+            )
 
     try:
         if jobs is None:
@@ -1240,65 +1274,52 @@ async def job_researcher_node(state: CoraState) -> dict[str, Any]:
                 location=location,
                 target_role=raw_target_role,
             )
-            await asyncio.to_thread(set_cached_json, cache_key, jobs, 3600)
+            set_memory_cached_jobs(cache_key, jobs)
+            await asyncio.to_thread(set_cached_json, cache_key, jobs, 1800)
             provider, _ = get_last_llm_meta()
             logger.info(
                 f"[TIMING] job_researcher: {provider} ({int((time.perf_counter() - node_start) * 1000)}ms)"
             )
 
-        top_lines = [
-            f"- {job['title']} at {job['company']} ({job['location']}, {job['match_score']}% match)"
-            for job in jobs[:3]
-        ]
         prior_reply = (state.get("reply") or "").strip()
         prefix = f"{prior_reply}\n\n" if state.get("should_chain_jobs") and prior_reply else ""
-
         requested_city = raw_location.split(",")[0].strip()
-        is_generic_location = requested_city.lower() in {
-            "",
-            "remote",
-            "hybrid",
-            "india",
-            "india / remote",
-            "anywhere",
-            "global",
-            "worldwide",
-        }
-        has_direct_city_match = is_generic_location or any(
-            location_matches_request(requested_city, str(job.get("location") or ""))
-            for job in jobs
-        )
-        if not has_direct_city_match:
-            real_hubs: list[str] = []
-            for job in jobs:
-                hub_raw = str(job.get("location") or "").strip()
-                hub = hub_raw.split(",")[0].strip()
-                if hub and hub.lower() not in {h.lower() for h in real_hubs}:
-                    real_hubs.append(hub)
-            hubs_preview = real_hubs[:3]
-            if len(hubs_preview) == 1:
-                hubs_text = hubs_preview[0]
-            elif len(hubs_preview) == 2:
-                hubs_text = f"{hubs_preview[0]} and {hubs_preview[1]}"
-            elif hubs_preview:
-                hubs_text = f"{', '.join(hubs_preview[:-1])}, and {hubs_preview[-1]}"
-            else:
-                hubs_text = "nearby tech hubs and Remote"
-            role_hint = raw_target_role or (current_resume.get("headline") or "").strip()
-            role_phrase = f"{role_hint} " if role_hint else ""
-            header_line = (
-                f"Not many {role_phrase}roles directly in {requested_city}, "
-                f"so I pulled the closest matches in {hubs_text}:"
+
+        if not jobs:
+            empty_target = (
+                requested_city
+                if is_specific_city_query(raw_location) and requested_city
+                else location
             )
-        elif raw_target_role:
-            header_line = f"Here are top {raw_target_role} matches ({location}):"
+            reply = (
+                f"{prefix}No verified openings found in **{empty_target}** right now.\n\n"
+                "- Try switching **Work Mode** to **Remote** in the **Jobs** tab, or clear the location filter to broaden your search."
+            )
+            return {
+                "reply": reply,
+                "updated_section": state.get("updated_section")
+                if state.get("should_chain_jobs")
+                else None,
+                "jobs": [],
+                "pending_action": None,
+                "target_location": raw_location or None,
+                "target_role": raw_target_role,
+                "should_chain_jobs": False,
+            }
+
+        top_lines = [
+            f"- **{job['title']}** at {job['company']} ({job['location']}, **{job['match_score']}%** match)"
+            for job in jobs[:4]
+        ]
+        if raw_target_role:
+            header_line = f"Found **{len(jobs)}** {raw_target_role} matches in **{location}**:"
         else:
-            header_line = f"Here are top matching roles ({location}):"
+            header_line = f"Found **{len(jobs)}** matching roles in **{location}**:"
 
         reply = (
             f"{prefix}{header_line}\n"
             + "\n".join(top_lines)
-            + "\n\nOpen the Jobs tab on the right to filter by company tier, work mode, experience, and apply."
+            + "\n\nOpen the **Jobs** tab to filter by company tier, work mode, and apply."
         )
         return {
             "reply": reply,

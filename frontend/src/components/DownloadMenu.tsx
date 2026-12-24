@@ -121,7 +121,7 @@ export function DownloadMenu({
         }
         onClick={() => setOpen((prev) => !prev)}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center gap-1.5 rounded-lg bg-[#4F46E5] font-semibold text-white shadow-[0_1px_2px_rgba(79,70,229,0.25)] transition-[color,background-color,transform] duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+        className={`inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] font-semibold text-white shadow-[0_1px_2px_rgba(79,70,229,0.2)] transition-[color,background-color,transform] duration-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
           compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
         } ${
           !isDisabled
