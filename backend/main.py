@@ -38,7 +38,11 @@ from graph.workflow import build_cora_graph  # noqa: E402
 from services.auth import get_optional_user  # noqa: E402
 from services.cache import get_cached_json, set_cached_json  # noqa: E402
 from services.job_researcher import (  # noqa: E402
+    CompanyTier,
+    ExperienceLevelFilter,
     JobResearchError,
+    JobTypeFilter,
+    WorkModeFilter,
     build_jobs_cache_key,
     has_job_research_context,
     research_jobs,
@@ -72,9 +76,10 @@ logger.add(
 
 
 def _get_allowed_origins() -> list[str]:
-    raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
+    default_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    raw = os.getenv("ALLOWED_ORIGINS", "")
     origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
-    return origins or ["http://localhost:5173"]
+    return origins or default_origins
 
 
 class ChatTurnMessage(BaseModel):
@@ -90,7 +95,7 @@ class ChatRequest(BaseModel):
     messages: list[ChatTurnMessage] = Field(..., min_length=1)
     resume_json: dict[str, Any] = Field(default_factory=dict)
     verified_facts: list[str] = Field(default_factory=list)
-    target_location: str | None = Field(default=None, max_length=120)
+    target_location: str | None = Field(default=None, max_length=160)
     template: ResumeTemplate = "classic"
 
 
@@ -99,12 +104,19 @@ class JobOpportunity(BaseModel):
 
     title: str
     company: str
+    company_type: CompanyTier = "tier2_midsize"
+    company_type_label: str = "Tier-2 / Mid-size"
     location: str
+    work_mode: Literal["Remote", "Hybrid", "On-site"] = "On-site"
+    experience_level: str = "0–2 yrs"
+    job_type: Literal["Full-time", "Part-time", "Internship", "Contract"] = "Full-time"
     match_score: int
     matching_skills: list[str]
     missing_skills: list[str]
     reason: str
     apply_url: str
+    link_type: Literal["direct", "search"] = "search"
+    apply_source: str = "LinkedIn"
 
 
 class ChatResponse(BaseModel):
@@ -141,7 +153,12 @@ class ResearchJobsRequest(BaseModel):
     """Payload accepted by POST /api/v1/research-jobs."""
 
     resume_json: dict[str, Any] = Field(default_factory=dict)
-    location: str | None = Field(default="India / Remote", max_length=120)
+    location: str | None = Field(default=None, max_length=160)
+    role: str | None = Field(default=None, max_length=120)
+    company_types: list[CompanyTier] = Field(default_factory=list)
+    work_mode: WorkModeFilter = "all"
+    experience_level: ExperienceLevelFilter = "all"
+    job_type: JobTypeFilter = "all"
 
 
 class ResearchJobsResponse(BaseModel):
@@ -389,22 +406,32 @@ async def research_jobs_endpoint(
     request: Request,
     _user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> ResearchJobsResponse:
-    """Return 5-6 matched job opportunities derived from the user's resume_json."""
+    """Return balanced, filter-matched job opportunities derived from resume_json."""
     if not has_job_research_context(payload.resume_json):
         raise HTTPException(
             status_code=400,
             detail="Add your target role, skills, or a project in chat (or upload a PDF) before searching for jobs.",
         )
 
-    cache_key = build_jobs_cache_key(payload.resume_json, payload.location)
-    key_prefix = cache_key[:22]
+    cache_key = build_jobs_cache_key(
+        payload.resume_json,
+        payload.location,
+        target_role=payload.role,
+        company_types=payload.company_types,
+        work_mode=payload.work_mode,
+        experience_level=payload.experience_level,
+        job_type=payload.job_type,
+    )
+    key_prefix = cache_key[:26]
     headline = str(payload.resume_json.get("headline") or "")
     cached_jobs = await asyncio.to_thread(get_cached_json, cache_key)
     if isinstance(cached_jobs, list) and cached_jobs:
         try:
             validated = [JobOpportunity(**job) for job in cached_jobs]
             logger.info(
-                f"[CACHE] research-jobs HIT key={key_prefix} location={payload.location!r} headline={headline!r}"
+                f"[CACHE] research-jobs HIT key={key_prefix} location={payload.location!r} "
+                f"role={payload.role!r} tiers={payload.company_types!r} work_mode={payload.work_mode!r} "
+                f"exp={payload.experience_level!r} job_type={payload.job_type!r} headline={headline!r}"
             )
             return ResearchJobsResponse(
                 jobs=validated,
@@ -416,13 +443,20 @@ async def research_jobs_endpoint(
             )
     else:
         logger.info(
-            f"[CACHE] research-jobs MISS key={key_prefix} location={payload.location!r} headline={headline!r}"
+            f"[CACHE] research-jobs MISS key={key_prefix} location={payload.location!r} "
+            f"role={payload.role!r} tiers={payload.company_types!r} work_mode={payload.work_mode!r} "
+            f"exp={payload.experience_level!r} job_type={payload.job_type!r} headline={headline!r}"
         )
 
     try:
         jobs = await research_jobs(
             payload.resume_json,
             location=payload.location,
+            target_role=payload.role,
+            company_types=payload.company_types,
+            work_mode=payload.work_mode,
+            experience_level=payload.experience_level,
+            job_type=payload.job_type,
         )
         await asyncio.to_thread(set_cached_json, cache_key, jobs, 3600)
         return ResearchJobsResponse(
@@ -460,7 +494,7 @@ async def locations_autocomplete_endpoint(
         ) as client:
             response = await client.get(
                 "https://photon.komoot.io/api/",
-                params={"q": query, "limit": 6, "lang": "en"},
+                params={"q": query, "limit": 8, "lang": "en"},
             )
             response.raise_for_status()
             payload = response.json()
@@ -485,8 +519,8 @@ async def locations_autocomplete_endpoint(
         if not isinstance(props, dict):
             continue
         parts: list[str] = []
-        for field in ("name", "state", "country"):
-            raw_val = props.get(field)
+        primary = props.get("name") or props.get("city")
+        for raw_val in (primary, props.get("state"), props.get("country")):
             text = str(raw_val).strip() if raw_val else ""
             if text and text.lower() not in {p.lower() for p in parts}:
                 parts.append(text)

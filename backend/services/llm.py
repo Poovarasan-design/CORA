@@ -255,6 +255,88 @@ async def generate_json(
     return _extract_json_object(raw)
 
 
+def _extract_grounding_urls(response: Any) -> list[str]:
+    """Extract verified web URIs strictly from Gemini grounding_metadata chunks."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        metadata = getattr(candidate, "grounding_metadata", None)
+        if metadata is None:
+            continue
+        chunks = getattr(metadata, "grounding_chunks", None) or []
+        for chunk in chunks:
+            web = getattr(chunk, "web", None)
+            uri = str(getattr(web, "uri", None) or "").strip() if web is not None else ""
+            if uri.startswith(("https://", "http://")) and uri not in seen:
+                seen.add(uri)
+                urls.append(uri)
+    return urls
+
+
+def _call_gemini_grounded_sync(
+    *,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+) -> tuple[str, list[str]]:
+    client = _get_gemini_client()
+    if client is None:
+        raise LLMServiceError("GEMINI_API_KEY is not configured")
+
+    # Note: Do not set response_mime_type="application/json" alongside GoogleSearch tool,
+    # as several Gemini models disallow combining structured MIME mode with search grounding.
+    response = client.models.generate_content(
+        model=model,
+        contents=_to_gemini_contents(messages),
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=temperature,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        ),
+    )
+    text = (getattr(response, "text", None) or "").strip()
+    if not text:
+        raise LLMServiceError(f"Empty grounded response from Gemini model {model}")
+    return text, _extract_grounding_urls(response)
+
+
+async def generate_grounded_json(
+    *,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    model: str = SYNTHESIS_MODEL,
+    temperature: float = 0.2,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run Gemini with Google Search grounding and return (parsed_json, verified_urls)."""
+    if not messages:
+        raise LLMServiceError("At least one message is required")
+
+    total_start = time.perf_counter()
+    try:
+        raw, grounded_urls = await asyncio.to_thread(
+            _call_gemini_grounded_sync,
+            model=model,
+            system_prompt=system_prompt,
+            messages=messages,
+            temperature=temperature,
+        )
+        parsed = _extract_json_object(raw)
+        _last_llm_meta.set(
+            ("gemini-grounded", int((time.perf_counter() - total_start) * 1000))
+        )
+        return parsed, grounded_urls
+    except Exception as exc:
+        logger.warning(
+            "Gemini Google Search grounded call failed",
+            gemini_model=model,
+            error_type=type(exc).__name__,
+            elapsed_ms=int((time.perf_counter() - total_start) * 1000),
+        )
+        raise LLMServiceError(f"Grounded search failed: {type(exc).__name__}") from exc
+
+
 def _call_gemini_image_sync(
     *,
     model: str,

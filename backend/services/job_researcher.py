@@ -1,50 +1,106 @@
-"""Job researcher service matching resume_json against target opportunities."""
+"""Job researcher service matching resume_json against balanced Tier-1/2/3 & Startup roles."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-from typing import Any
-from urllib.parse import urlencode
+from typing import Any, Literal
+from urllib.parse import quote_plus, urlencode, urlparse
 
 from loguru import logger
 
-from services.llm import SYNTHESIS_MODEL, LLMServiceError, generate_json
+from services.llm import (
+    SYNTHESIS_MODEL,
+    LLMServiceError,
+    generate_grounded_json,
+    generate_json,
+)
 from services.resume_schema import ensure_resume_shape
 
-JOB_RESEARCH_SYSTEM_PROMPT = """You are CORA's career and job-market researcher.
-Given a candidate's verified resume JSON, preferred location, and optional `requested_target_role`, propose 5 to 6 realistic, relevant job opportunities.
+CompanyTier = Literal["tier1_mnc", "tier2_midsize", "tier3_local", "startup"]
+WorkModeFilter = Literal["all", "remote", "hybrid", "onsite"]
+ExperienceLevelFilter = Literal["all", "intern", "fresher", "0-2", "2-5", "senior"]
+JobTypeFilter = Literal["all", "full-time", "part-time", "internship", "contract"]
+
+COMPANY_TYPE_LABELS: dict[CompanyTier, str] = {
+    "tier1_mnc": "Tier-1 / MNC",
+    "tier2_midsize": "Tier-2 / Mid-size",
+    "tier3_local": "Tier-3 / Local",
+    "startup": "Startup",
+}
+
+WORK_MODE_LABELS: dict[str, str] = {
+    "remote": "Remote",
+    "hybrid": "Hybrid",
+    "onsite": "On-site",
+}
+
+EXPERIENCE_LEVEL_LABELS: dict[str, str] = {
+    "intern": "Intern",
+    "fresher": "Fresher / Entry-level",
+    "0-2": "0–2 yrs",
+    "2-5": "2–5 yrs",
+    "senior": "Senior",
+}
+
+JOB_TYPE_LABELS: dict[str, str] = {
+    "full-time": "Full-time",
+    "part-time": "Part-time",
+    "internship": "Internship",
+    "contract": "Contract",
+}
+
+JOB_RESEARCH_SYSTEM_PROMPT = """You are CORA's global career and job-market researcher.
+Given a candidate's verified resume JSON, preferred location (anywhere worldwide), optional `requested_target_role`, and user-controlled filters (`company_types`, `work_mode`, `experience_level`, `job_type`), propose realistic, relevant job opportunities.
 
 CRITICAL RULES:
 1. Return ONLY valid JSON in this exact shape (replace every placeholder value — never copy example strings):
 {
   "jobs": [
     {
-      "title": "<Role title matching this candidate and requested_target_role>",
+      "title": "<Role title matching candidate, filters, and requested_target_role>",
       "company": "<Real company likely hiring for this role>",
-      "location": "<Company's actual hiring city or Remote>",
+      "company_type": "tier1_mnc" | "tier2_midsize" | "tier3_local" | "startup",
+      "location": "<Company's actual hiring city/country or Remote>",
+      "work_mode": "Remote" | "Hybrid" | "On-site",
+      "experience_level": "Intern" | "Fresher / Entry-level" | "0–2 yrs" | "2–5 yrs" | "Senior",
+      "job_type": "Full-time" | "Part-time" | "Internship" | "Contract",
       "match_score": 82,
       "matching_skills": ["<Skill verified in candidate resume>"],
       "missing_skills": ["<Relevant skill not yet in resume>"],
-      "reason": "One concise sentence explaining why this candidate fits the role."
+      "reason": "One concise sentence explaining why this candidate fits the role.",
+      "apply_url": "<ONLY if returned directly by live search results; otherwise omit or empty string>"
     }
   ]
 }
-2. Generate between 5 and 6 jobs.
-3. `match_score` must be an integer reflecting honest skill overlap: between 60 and 98 for resume-inferred best-fit roles, or between 25 and 95 when evaluating an explicit `requested_target_role` where the candidate may have partial overlap or major skill gaps.
-4. `matching_skills` must ONLY include skills/tools actually present in the candidate's resume (transferable verified skills are fine; return an empty list if none genuinely apply).
-5. `missing_skills` must list 1 to 4 high-value, realistic keywords for that role that are NOT yet in the resume.
-6. Keep `reason` to 1 natural, specific sentence (no buzzwords or filler).
-7. STRICT GEOGRAPHIC HONESTY (CRITICAL):
-   - NEVER invent or stamp the requested city onto a company unless that company is genuinely known to have an office or active hiring hub in that city (e.g., NEVER output "Zoho Corporation · Theni", "Razorpay · Theni", "TCS · Theni", or "Amazon Web Services · Theni / Remote").
-   - Always set `location` to the company's ACTUAL likely hiring city (e.g., "Chennai", "Madurai", "Coimbatore", "Bengaluru", "Hyderabad", or "Remote"). When a state/region is requested (e.g., "Tamil Nadu"), prefer actual hiring hubs inside that state (e.g., "Chennai", "Coimbatore", "Madurai") plus "Remote".
-   - If the requested location is a smaller city/town with few or no realistic matches for the target role (e.g., DevOps/SRE or product roles in Theni), transparently return "Remote" roles and the closest major tech hubs (e.g., "Madurai", "Coimbatore", "Chennai", "Bengaluru") labeled with their real locations.
-8. HARD RULE — EXPLICIT TARGET ROLE OVERRIDES RESUME ROLE (CRITICAL):
-   - When `requested_target_role` is non-empty (e.g., "Backend Developer"), EVERY single returned job `title` MUST directly match `requested_target_role` (e.g., "Backend Developer", "Backend Engineer", "Python Backend Engineer", "Node.js / Go Backend Developer").
-   - NEVER return titles from the candidate's current resume domain (e.g., do NOT return DevOps Engineer, SRE, Cloud Engineer, Frontend Developer, or Fullstack Developer roles when `requested_target_role` is "Backend Developer").
-   - Score `match_score` honestly against the candidate's actual overlapping skills (e.g., Python, Docker, SQL, AWS, Linux, Kubernetes) and put the missing target-role skills (skill gaps, e.g., REST APIs, Node.js, FastAPI, PostgreSQL, system design, message queues) in `missing_skills`. Briefly mention both transferable overlap and key gaps in `reason`.
-   - When `requested_target_role` is null/empty, infer the best-fitting roles from the resume as usual."""
+2. DO NOT BIAS ONLY TOWARD FAMOUS MNCs:
+   - When `company_types` is empty (meaning "All"), return 7 to 8 jobs with a BALANCED mix across ALL tiers:
+     - 2 jobs with `"company_type": "tier1_mnc"` (large global MNCs, Big Tech, or major IT enterprises)
+     - 2 jobs with `"company_type": "tier2_midsize"` (mid-size product companies, established regional IT firms, or growing service providers)
+     - 2 jobs with `"company_type": "tier3_local"` (smaller local IT companies, digital/web agencies, regional software firms, or SMEs)
+     - 1 to 2 jobs with `"company_type": "startup"` (early-stage, seed, or funded startups hiring regionally or remotely)
+   - When `company_types` is non-empty, return 5 to 7 jobs STRICTLY belonging to the requested `company_types` values only.
+3. RESPECT ALL ACTIVE FILTERS:
+   - If `work_mode` is not `"all"`, every returned job must match that work mode (`Remote`, `Hybrid`, or `On-site`).
+   - If `experience_level` is not `"all"`, tailor titles, seniority, and `experience_level` to match it.
+   - If `job_type` is not `"all"`, tailor `job_type` and role titles to match it.
+4. `match_score` must be an integer reflecting honest skill overlap: between 60 and 98 for resume-inferred best-fit roles, or between 25 and 95 when evaluating an explicit `requested_target_role` where the candidate may have partial overlap or major skill gaps.
+5. `matching_skills` must ONLY include skills/tools actually present in the candidate's resume (transferable verified skills are fine; return an empty list if none genuinely apply).
+6. `missing_skills` must list 1 to 4 high-value, realistic keywords for that role that are NOT yet in the resume.
+7. Keep `reason` to 1 natural, specific sentence (no buzzwords or filler).
+8. WORLDWIDE GEOGRAPHIC HONESTY (CRITICAL):
+   - Support ANY city, state, country, or `"Remote"` anywhere in the world (e.g., Theni, Madurai, Chennai, Bengaluru, London, Dubai, New York, Toronto, Berlin, Singapore, Sydney, etc.).
+   - NEVER invent or stamp the requested city onto a company unless that company genuinely has an office or active hiring hub there (e.g., NEVER output "Zoho Corporation · Theni", "Razorpay · Theni", or "Amazon · Theni").
+   - Always set `location` to the company's ACTUAL likely hiring city/country (or `"Remote"`).
+   - If the requested location is a smaller city/town (Tier-2/Tier-3) with fewer big MNC offices, actively look for real local IT firms/agencies/SMEs in that EXACT city for `"tier3_local"` entries, and transparently include nearby regional hubs and `"Remote"` roles labeled with their real locations for other tiers.
+9. HARD RULE — NEVER FABRICATE DIRECT URLs:
+   - Never guess, construct, or hallucinate a job posting URL. Leave `apply_url` as `""` unless a live search tool directly returned that exact job posting link. The backend will attach verified working search links when no direct URL is provided.
+10. HARD RULE — EXPLICIT TARGET ROLE OVERRIDES RESUME ROLE (CRITICAL):
+   - When `requested_target_role` is non-empty, EVERY single returned job `title` MUST directly match `requested_target_role` (or a closely aligned specialization of it).
+   - Score `match_score` honestly against the candidate's actual overlapping skills and list missing target-role skills in `missing_skills`. Briefly mention both transferable overlap and key gaps in `reason`.
+   - When `requested_target_role` is null/empty, infer the best-fitting roles from the resume."""
 
 
 class JobResearchError(ValueError):
@@ -74,12 +130,96 @@ def normalize_target_location(
 ) -> str:
     """Resolve the canonical location string for job matching and cache keys."""
     resume = ensure_resume_shape(resume_json)
-    return (location or "").strip() or resume["location"] or "India / Remote"
+    return (location or "").strip() or resume["location"] or "Global / Remote"
 
 
 def normalize_target_role(target_role: str | None = None) -> str:
     """Return a whitespace-normalized explicit target role string, or empty string."""
     return " ".join((target_role or "").split()).strip()
+
+
+def normalize_company_types(raw_types: list[str] | None) -> list[CompanyTier]:
+    """Deduplicate and validate requested company tier filter values."""
+    if not raw_types:
+        return []
+    valid = set(COMPANY_TYPE_LABELS.keys())
+    result: list[CompanyTier] = []
+    for item in raw_types:
+        mapped = _map_company_type(item)
+        if mapped in valid and mapped not in result:
+            result.append(mapped)
+    return result
+
+
+def _map_company_type(raw: Any, fallback: CompanyTier = "tier2_midsize") -> CompanyTier:
+    text = " ".join(str(raw or "").lower().replace("_", " ").replace("-", " ").split())
+    if not text:
+        return fallback
+    if any(k in text for k in ("tier 1", "tier1", "mnc", "big tech", "faang", "maang", "enterprise", "global tech", "fortune")):
+        return "tier1_mnc"
+    if any(k in text for k in ("startup", "seed", "series a", "series b", "early stage", "yc", "scale up", "venture")):
+        return "startup"
+    if any(k in text for k in ("tier 3", "tier3", "local", "sme", "smb", "agency", "studio", "boutique", "small")):
+        return "tier3_local"
+    if any(k in text for k in ("tier 2", "tier2", "mid size", "midsize", "mid market", "regional", "service", "product")):
+        return "tier2_midsize"
+    return fallback
+
+
+def _map_work_mode(
+    raw: Any,
+    location: str,
+    requested_work_mode: WorkModeFilter = "all",
+) -> Literal["Remote", "Hybrid", "On-site"]:
+    if requested_work_mode in WORK_MODE_LABELS:
+        return WORK_MODE_LABELS[requested_work_mode]  # type: ignore[return-value]
+    text = str(raw or "").strip().lower()
+    if "remote" in text or "wfh" in text or "work from home" in text or "anywhere" in text:
+        return "Remote"
+    if "hybrid" in text:
+        return "Hybrid"
+    if "on-site" in text or "onsite" in text or "office" in text or "in-person" in text:
+        return "On-site"
+    if "remote" in location.lower():
+        return "Remote"
+    return "On-site"
+
+
+def _map_experience_level(
+    raw: Any,
+    title: str,
+    requested_exp: ExperienceLevelFilter = "all",
+) -> str:
+    if requested_exp in EXPERIENCE_LEVEL_LABELS:
+        return EXPERIENCE_LEVEL_LABELS[requested_exp]
+    text = f"{raw or ''} {title}".strip().lower()
+    if "intern" in text or "trainee" in text:
+        return "Intern"
+    if any(k in text for k in ("fresher", "entry", "graduate", "new grad", "junior")):
+        return "Fresher / Entry-level"
+    if any(k in text for k in ("senior", "staff", "principal", "lead", "architect", "5+", "6+", "7+")):
+        return "Senior"
+    if any(k in text for k in ("2–5", "2-5", "mid", "ii", "3+", "4+")):
+        return "2–5 yrs"
+    return "0–2 yrs"
+
+
+def _map_job_type(
+    raw: Any,
+    title: str,
+    requested_job_type: JobTypeFilter = "all",
+    requested_exp: ExperienceLevelFilter = "all",
+) -> Literal["Full-time", "Part-time", "Internship", "Contract"]:
+    if requested_job_type in JOB_TYPE_LABELS:
+        return JOB_TYPE_LABELS[requested_job_type]  # type: ignore[return-value]
+    text = f"{raw or ''} {title}".strip().lower()
+    if "intern" in text or requested_exp == "intern":
+        return "Internship"
+    if "part-time" in text or "part time" in text:
+        return "Part-time"
+    if any(k in text for k in ("contract", "freelance", "temp", "consultant")):
+        return "Contract"
+    return "Full-time"
 
 
 _REGION_CITY_MAP: dict[str, frozenset[str]] = {
@@ -107,6 +247,7 @@ _REGION_CITY_MAP: dict[str, frozenset[str]] = {
             "dindigul",
             "karur",
             "tiruppur",
+            "theni",
         }
     ),
     "karnataka": frozenset(
@@ -244,6 +385,40 @@ _CITY_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"thoothukudi", "tuticorin"}),
     frozenset({"delhi", "new delhi"}),
 )
+
+_INDIA_TERMS: frozenset[str] = frozenset(
+    {"india", "bharat"}
+    | {term for cities in _REGION_CITY_MAP.values() for term in cities}
+)
+
+
+def _is_india_location(location: str) -> bool:
+    lower = " ".join((location or "").lower().split())
+    if not lower:
+        return False
+    for term in _INDIA_TERMS:
+        if re.search(rf"\b{re.escape(term)}\b", lower):
+            return True
+    return False
+
+
+def _pick_indeed_domain(location: str) -> str:
+    lower = (location or "").lower()
+    if _is_india_location(location):
+        return "in.indeed.com"
+    if re.search(r"\b(uk|united kingdom|england|scotland|wales|london|manchester|birmingham|edinburgh|bristol)\b", lower):
+        return "uk.indeed.com"
+    if re.search(r"\b(uae|united arab emirates|dubai|abu dhabi|sharjah)\b", lower):
+        return "ae.indeed.com"
+    if re.search(r"\b(canada|toronto|vancouver|montreal|ottawa|calgary)\b", lower):
+        return "ca.indeed.com"
+    if re.search(r"\b(australia|sydney|melbourne|brisbane|perth|adelaide)\b", lower):
+        return "au.indeed.com"
+    if re.search(r"\b(singapore)\b", lower):
+        return "sg.indeed.com"
+    if re.search(r"\b(germany|deutschland|berlin|munich|münchen|frankfurt|hamburg)\b", lower):
+        return "de.indeed.com"
+    return "www.indeed.com"
 
 
 def location_matches_request(requested_place: str, job_location: str) -> bool:
@@ -385,15 +560,24 @@ def build_jobs_cache_key(
     resume_json: dict[str, Any] | None,
     location: str | None = None,
     target_role: str | None = None,
+    company_types: list[str] | None = None,
+    work_mode: WorkModeFilter = "all",
+    experience_level: ExperienceLevelFilter = "all",
+    job_type: JobTypeFilter = "all",
 ) -> str:
-    """Compute a deterministic SHA-256 cache key for location + target_role + resume content."""
+    """Compute a deterministic SHA-256 cache key for location + role + filters + resume."""
     resume = ensure_resume_shape(resume_json)
     target_location = normalize_target_location(resume, location).lower()
     normalized_role = normalize_target_role(target_role).lower()
+    normalized_tiers = sorted(normalize_company_types(company_types))
     resume_fingerprint = _build_resume_cache_fingerprint(resume)
     canonical_payload = {
         "location": target_location,
         "target_role": normalized_role,
+        "company_types": normalized_tiers,
+        "work_mode": work_mode,
+        "experience_level": experience_level,
+        "job_type": job_type,
         "resume": resume_fingerprint,
     }
     encoded = json.dumps(
@@ -402,23 +586,178 @@ def build_jobs_cache_key(
         separators=(",", ":"),
     ).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
-    return f"cora:jobs:{digest}"
+    return f"cora:jobs:v2:{digest}"
 
 
-def _build_linkedin_search_url(title: str, location: str) -> str:
-    clean_title = re.sub(r"\s*[—–-]\s*.*$", "", title).strip() or title.strip()
-    params = {
+def _clean_search_title(title: str) -> str:
+    return re.sub(r"\s*[—–-]\s*.*$", "", title).strip() or title.strip()
+
+
+def _slugify(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return cleaned
+
+
+def _build_linkedin_search_url(
+    title: str,
+    location: str,
+    work_mode: str = "On-site",
+    experience_level: ExperienceLevelFilter = "all",
+    job_type: str = "Full-time",
+) -> str:
+    clean_title = _clean_search_title(title)
+    clean_loc = location.strip()
+    if clean_loc.lower() in {"global / remote", "global", "worldwide", "anywhere"}:
+        clean_loc = "Worldwide"
+    params: dict[str, str] = {
         "keywords": clean_title,
-        "location": location.strip() or "India",
+        "location": clean_loc or "Worldwide",
     }
+    wt_map = {"On-site": "1", "Remote": "2", "Hybrid": "3"}
+    if work_mode in wt_map:
+        params["f_WT"] = wt_map[work_mode]
+    jt_map = {
+        "Full-time": "F",
+        "Part-time": "P",
+        "Internship": "I",
+        "Contract": "C",
+    }
+    if job_type in jt_map:
+        params["f_JT"] = jt_map[job_type]
+    exp_map = {"intern": "1", "fresher": "2", "0-2": "3", "2-5": "4", "senior": "5"}
+    if experience_level in exp_map:
+        params["f_E"] = exp_map[experience_level]
     return f"https://www.linkedin.com/jobs/search/?{urlencode(params)}"
+
+
+def _build_indeed_search_url(title: str, location: str) -> str:
+    clean_title = _clean_search_title(title)
+    clean_loc = location.strip()
+    if clean_loc.lower() in {"global / remote", "global", "worldwide", "anywhere"}:
+        clean_loc = "Remote"
+    domain = _pick_indeed_domain(clean_loc)
+    params = {"q": clean_title, "l": clean_loc or "Remote"}
+    return f"https://{domain}/jobs?{urlencode(params)}"
+
+
+def _build_naukri_search_url(
+    title: str,
+    location: str,
+    experience_level: ExperienceLevelFilter = "all",
+) -> str:
+    clean_title = _clean_search_title(title)
+    role_slug = _slugify(clean_title) or "software"
+    clean_loc = location.split(",")[0].strip()
+    params: dict[str, str] = {"k": clean_title}
+    if clean_loc and clean_loc.lower() not in {"global / remote", "global", "worldwide", "anywhere"}:
+        params["l"] = clean_loc
+    exp_map = {"intern": "0", "fresher": "0", "0-2": "1", "2-5": "3", "senior": "6"}
+    if experience_level in exp_map:
+        params["experience"] = exp_map[experience_level]
+    return f"https://www.naukri.com/{role_slug}-jobs?{urlencode(params)}"
+
+
+def _build_internshala_search_url(title: str, work_mode: str) -> str:
+    clean_title = _clean_search_title(title)
+    slug = _slugify(clean_title)
+    if work_mode == "Remote" and not slug:
+        return "https://internshala.com/internships/work-from-home-internships/"
+    if work_mode == "Remote" and slug:
+        return f"https://internshala.com/internships/work-from-home-internships/keywords-{slug}/"
+    if slug:
+        return f"https://internshala.com/internships/keywords-{slug}/"
+    return "https://internshala.com/internships/"
+
+
+def _build_wellfound_search_url(title: str) -> str:
+    clean_title = _clean_search_title(title)
+    return f"https://wellfound.com/jobs?q={quote_plus(clean_title)}"
+
+
+def _normalize_url_key(url: str) -> str:
+    return (url or "").strip().split("#", 1)[0].rstrip("/").lower()
+
+
+def _is_verified_direct_url(candidate_url: str, verified_url_keys: set[str]) -> bool:
+    if not candidate_url or not verified_url_keys:
+        return False
+    cleaned = candidate_url.strip()
+    if not cleaned.startswith(("https://", "http://")):
+        return False
+    if _normalize_url_key(cleaned) not in verified_url_keys:
+        return False
+    parsed = urlparse(cleaned)
+    if not parsed.netloc:
+        return False
+    # Reject bare homepages so direct links point to an actual posting/page.
+    if len(parsed.path.strip("/")) < 2 and not parsed.query:
+        return False
+    return True
+
+
+def _resolve_apply_link(
+    *,
+    raw_url: Any,
+    verified_url_keys: set[str],
+    title: str,
+    location: str,
+    company_type: CompanyTier,
+    work_mode: str,
+    experience_level: ExperienceLevelFilter,
+    job_type: str,
+    effective_target_location: str,
+) -> tuple[str, Literal["direct", "search"], str]:
+    candidate_url = str(raw_url or "").strip()
+    if _is_verified_direct_url(candidate_url, verified_url_keys):
+        return candidate_url, "direct", "Direct"
+
+    search_location = (
+        "Remote"
+        if work_mode == "Remote" and "remote" not in location.lower()
+        else location
+    )
+    india_scope = _is_india_location(location) or _is_india_location(effective_target_location)
+
+    if (job_type == "Internship" or "intern" in title.lower()) and india_scope:
+        return _build_internshala_search_url(title, work_mode), "search", "Internshala"
+
+    if company_type == "startup":
+        return _build_wellfound_search_url(title), "search", "Wellfound"
+
+    if company_type == "tier3_local":
+        return _build_indeed_search_url(title, search_location), "search", "Indeed"
+
+    if company_type == "tier2_midsize" and india_scope:
+        return (
+            _build_naukri_search_url(title, search_location, experience_level),
+            "search",
+            "Naukri",
+        )
+
+    return (
+        _build_linkedin_search_url(
+            title,
+            search_location,
+            work_mode=work_mode,
+            experience_level=experience_level,
+            job_type=job_type,
+        ),
+        "search",
+        "LinkedIn",
+    )
 
 
 def _normalize_jobs(
     raw_jobs: Any,
     resume_skills: list[str],
     default_location: str,
+    *,
     target_role: str | None = None,
+    requested_company_types: list[CompanyTier] | None = None,
+    requested_work_mode: WorkModeFilter = "all",
+    requested_experience_level: ExperienceLevelFilter = "all",
+    requested_job_type: JobTypeFilter = "all",
+    verified_urls: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_jobs, list):
         return []
@@ -426,17 +765,46 @@ def _normalize_jobs(
     has_explicit_role = bool(normalize_target_role(target_role))
     min_score = 25 if has_explicit_role else 60
     resume_skill_lookup = {s.lower(): s for s in resume_skills}
+    allowed_tiers = set(requested_company_types or [])
+    verified_url_keys = {_normalize_url_key(u) for u in (verified_urls or []) if u}
     normalized: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
 
-    for item in raw_jobs[:6]:
+    for item in raw_jobs[:10]:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or "").strip()
         company = str(item.get("company") or "").strip()
         if not title or not company:
             continue
+        dedupe_key = (title.lower(), company.lower())
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
 
-        location = str(item.get("location") or "").strip() or "Remote"
+        location = str(item.get("location") or "").strip() or (
+            "Remote" if requested_work_mode == "remote" else default_location
+        )
+        default_tier: CompanyTier = (
+            requested_company_types[0] if requested_company_types else "tier2_midsize"
+        )
+        company_type = _map_company_type(item.get("company_type"), fallback=default_tier)
+        work_mode = _map_work_mode(
+            item.get("work_mode"),
+            location,
+            requested_work_mode=requested_work_mode,
+        )
+        experience_level = _map_experience_level(
+            item.get("experience_level"),
+            title,
+            requested_exp=requested_experience_level,
+        )
+        job_type = _map_job_type(
+            item.get("job_type"),
+            title,
+            requested_job_type=requested_job_type,
+            requested_exp=requested_experience_level,
+        )
 
         try:
             score_val = int(round(float(item.get("match_score", 75))))
@@ -469,28 +837,56 @@ def _normalize_jobs(
             f"Matches your background in {', '.join(matching_skills[:3]) or 'software engineering'}."
         )
 
+        apply_url, link_type, apply_source = _resolve_apply_link(
+            raw_url=item.get("apply_url"),
+            verified_url_keys=verified_url_keys,
+            title=title,
+            location=location,
+            company_type=company_type,
+            work_mode=work_mode,
+            experience_level=requested_experience_level,
+            job_type=job_type,
+            effective_target_location=default_location,
+        )
+
         normalized.append(
             {
                 "title": title,
                 "company": company,
+                "company_type": company_type,
+                "company_type_label": COMPANY_TYPE_LABELS[company_type],
                 "location": location,
+                "work_mode": work_mode,
+                "experience_level": experience_level,
+                "job_type": job_type,
                 "match_score": match_score,
                 "matching_skills": matching_skills[:6],
                 "missing_skills": missing_skills[:5],
                 "reason": reason,
-                "apply_url": _build_linkedin_search_url(title, location),
+                "apply_url": apply_url,
+                "link_type": link_type,
+                "apply_source": apply_source,
             }
         )
 
-    return normalized
+    if allowed_tiers:
+        filtered = [job for job in normalized if job["company_type"] in allowed_tiers]
+        if filtered:
+            return filtered[:8]
+
+    return normalized[:8]
 
 
 async def research_jobs(
     resume_json: dict[str, Any] | None,
     location: str | None = None,
     target_role: str | None = None,
+    company_types: list[str] | None = None,
+    work_mode: WorkModeFilter = "all",
+    experience_level: ExperienceLevelFilter = "all",
+    job_type: JobTypeFilter = "all",
 ) -> list[dict[str, Any]]:
-    """Return 5-6 matching job opportunities derived from resume_json and optional target_role."""
+    """Return balanced, filter-matched job opportunities derived from resume_json."""
     resume = ensure_resume_shape(resume_json)
     if not has_job_research_context(resume):
         raise JobResearchError(
@@ -500,11 +896,25 @@ async def research_jobs(
 
     target_location = normalize_target_location(resume, location)
     normalized_role = normalize_target_role(target_role)
+    normalized_tiers = normalize_company_types(company_types)
     resume_skills = _extract_resume_skills(resume)
+
+    active_filters = {
+        "company_types": normalized_tiers,  # [] means balanced mix across all tiers
+        "company_type_labels": (
+            [COMPANY_TYPE_LABELS[t] for t in normalized_tiers]
+            if normalized_tiers
+            else ["Balanced mix: Tier-1 / MNC, Tier-2 / Mid-size, Tier-3 / Local & SME, Startup"]
+        ),
+        "work_mode": WORK_MODE_LABELS.get(work_mode, "All"),
+        "experience_level": EXPERIENCE_LEVEL_LABELS.get(experience_level, "All"),
+        "job_type": JOB_TYPE_LABELS.get(job_type, "All"),
+    }
 
     prompt_payload = {
         "preferred_location": target_location,
         "requested_target_role": normalized_role or None,
+        "filters": active_filters,
         "headline": resume["headline"],
         "summary": resume["summary"],
         "skills": resume["skills"],
@@ -518,46 +928,89 @@ async def research_jobs(
         ],
     }
 
-    user_content = (
-        f"Requested Target Role (HARD OVERRIDE — EVERY returned job title must match this role, NOT the resume's current role): {normalized_role}\n"
-        f"Candidate Resume Profile:\n{json.dumps(prompt_payload)}"
-        if normalized_role
-        else f"Candidate Resume Profile:\n{json.dumps(prompt_payload)}"
-    )
+    instructions: list[str] = []
+    if normalized_role:
+        instructions.append(
+            f"Requested Target Role (HARD OVERRIDE — EVERY returned job title must match this role, NOT the resume's current role): {normalized_role}"
+        )
+    if normalized_tiers:
+        labels = ", ".join(COMPANY_TYPE_LABELS[t] for t in normalized_tiers)
+        instructions.append(
+            f"Company Type Filter (STRICT): Only return jobs matching: {labels}."
+        )
+    else:
+        instructions.append(
+            "Company Type Mix (BALANCED): Return 7-8 jobs including 2 Tier-1/MNC, 2 Tier-2/Mid-size, 2 Tier-3/Local & SME, and 1-2 Startups."
+        )
+    if work_mode != "all":
+        instructions.append(f"Work Mode Filter (STRICT): {WORK_MODE_LABELS[work_mode]}.")
+    if experience_level != "all":
+        instructions.append(
+            f"Experience Level Filter (STRICT): {EXPERIENCE_LEVEL_LABELS[experience_level]}."
+        )
+    if job_type != "all":
+        instructions.append(f"Job Type Filter (STRICT): {JOB_TYPE_LABELS[job_type]}.")
+
+    user_content = "\n".join(instructions) + f"\nCandidate Resume Profile:\n{json.dumps(prompt_payload)}"
 
     logger.info(
         f"[JOB_RESEARCH] Calling LLM location={target_location!r} target_role={normalized_role!r} "
-        f"headline={resume['headline']!r} skills_count={len(resume_skills)} "
-        f"exp_count={len(resume['experience'])} proj_count={len(resume['projects'])} "
-        f"edu_count={len(resume['education'])} bullets_count={len(prompt_payload['bullets'])}"
+        f"tiers={normalized_tiers!r} work_mode={work_mode!r} exp={experience_level!r} job_type={job_type!r} "
+        f"headline={resume['headline']!r} skills_count={len(resume_skills)}"
     )
 
-    try:
-        result = await generate_json(
-            system_prompt=JOB_RESEARCH_SYSTEM_PROMPT,
-            messages=[
-                {
-                    "role": "user",
-                    "content": user_content,
-                }
-            ],
-            model=SYNTHESIS_MODEL,
-            temperature=0.2,
-        )
-    except LLMServiceError as exc:
-        logger.warning(
-            f"[JOB_RESEARCH] LLM call failed (no hardcoded fallback): {exc}"
-        )
-        raise JobResearchError(
-            "Unable to fetch matching jobs right now. Please try again in a moment.",
-            status_code=503,
-        ) from exc
+    use_grounding = os.getenv("ENABLE_JOB_SEARCH_GROUNDING", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+    result: dict[str, Any] | None = None
+    verified_urls: list[str] = []
+    if use_grounding:
+        try:
+            result, verified_urls = await generate_grounded_json(
+                system_prompt=JOB_RESEARCH_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": user_content}],
+                model=SYNTHESIS_MODEL,
+                temperature=0.2,
+            )
+            logger.info(
+                f"[JOB_RESEARCH] Grounded search succeeded verified_urls={len(verified_urls)}"
+            )
+        except LLMServiceError as exc:
+            logger.info(
+                f"[JOB_RESEARCH] Grounded search unavailable; falling back to JSON synthesis: {exc}"
+            )
+
+    if result is None:
+        try:
+            result = await generate_json(
+                system_prompt=JOB_RESEARCH_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": user_content}],
+                model=SYNTHESIS_MODEL,
+                temperature=0.2,
+            )
+        except LLMServiceError as exc:
+            logger.warning(
+                f"[JOB_RESEARCH] LLM call failed (no hardcoded fallback): {exc}"
+            )
+            raise JobResearchError(
+                "Unable to fetch matching jobs right now. Please try again in a moment.",
+                status_code=503,
+            ) from exc
 
     jobs = _normalize_jobs(
         result.get("jobs"),
         resume_skills,
         target_location,
         target_role=normalized_role or None,
+        requested_company_types=normalized_tiers,
+        requested_work_mode=work_mode,
+        requested_experience_level=experience_level,
+        requested_job_type=job_type,
+        verified_urls=verified_urls,
     )
     if not jobs:
         raw_jobs = result.get("jobs")
@@ -568,7 +1021,7 @@ async def research_jobs(
             f"raw_jobs_len={len(raw_jobs) if isinstance(raw_jobs, list) else 0}"
         )
         raise JobResearchError(
-            "Could not generate structured job matches from the current profile. Try adding a few more skills or project details.",
+            "Could not generate structured job matches from the current profile. Try adjusting your filters or adding a few more skills.",
             status_code=502,
         )
 

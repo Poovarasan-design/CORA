@@ -1188,7 +1188,7 @@ async def job_researcher_node(state: CoraState) -> dict[str, Any]:
     current_resume = ensure_resume_shape(state.get("resume_json"))
     raw_location = (state.get("target_location") or "").strip()
     raw_target_role = (state.get("target_role") or "").strip() or None
-    location = raw_location or "India / Remote"
+    location = raw_location or current_resume["location"] or "Global / Remote"
 
     if not has_job_research_context(current_resume):
         logger.info(
@@ -1298,7 +1298,7 @@ async def job_researcher_node(state: CoraState) -> dict[str, Any]:
         reply = (
             f"{prefix}{header_line}\n"
             + "\n".join(top_lines)
-            + "\n\nOpen the Jobs tab on the right to view all matches, skill gaps, and direct search links."
+            + "\n\nOpen the Jobs tab on the right to filter by company tier, work mode, experience, and apply."
         )
         return {
             "reply": reply,

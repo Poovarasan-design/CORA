@@ -68,13 +68,53 @@ export interface ResumeDocument {
   template?: ResumeTemplateId
 }
 
+export type CompanyTier =
+  | 'tier1_mnc'
+  | 'tier2_midsize'
+  | 'tier3_local'
+  | 'startup'
+
+export type WorkModeFilter = 'all' | 'remote' | 'hybrid' | 'onsite'
+
+export type ExperienceLevelFilter =
+  | 'all'
+  | 'intern'
+  | 'fresher'
+  | '0-2'
+  | '2-5'
+  | 'senior'
+
+export type JobTypeFilter =
+  | 'all'
+  | 'full-time'
+  | 'part-time'
+  | 'internship'
+  | 'contract'
+
+export type JobLinkType = 'direct' | 'search'
+
+export interface JobSearchFilters {
+  role: string
+  companyTypes: CompanyTier[]
+  workMode: WorkModeFilter
+  experienceLevel: ExperienceLevelFilter
+  jobType: JobTypeFilter
+}
+
 export interface JobOpportunity {
   title: string
   company: string
+  company_type?: CompanyTier
+  company_type_label?: string
   location: string
+  work_mode?: 'Remote' | 'Hybrid' | 'On-site'
+  experience_level?: string
+  job_type?: 'Full-time' | 'Part-time' | 'Internship' | 'Contract'
   match_score: number
   matching_skills: string[]
   missing_skills: string[]
   reason: string
   apply_url: string
+  link_type?: JobLinkType
+  apply_source?: string
 }

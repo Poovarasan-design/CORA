@@ -4,19 +4,27 @@ import {
   Briefcase,
   Check,
   MapPin,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
   Sparkles,
+  X,
 } from 'lucide-react'
-import { buildAtsXrayLines } from '../data/mockCoraData'
 import { DownloadMenu } from './DownloadMenu'
 import type {
+  CompanyTier,
+  ExperienceLevelFilter,
   JobOpportunity,
+  JobSearchFilters,
+  JobTypeFilter,
   ResumeDocument,
   ResumeSectionKey,
   ResumeTemplateId,
   VerifiedBullet,
+  WorkModeFilter,
 } from '../types/cora'
 
-export type BuilderTab = 'page' | 'xray' | 'jobs'
+export type BuilderTab = 'page' | 'jobs'
 
 const TEMPLATE_OPTIONS: readonly { id: ResumeTemplateId; label: string }[] = [
   { id: 'classic', label: 'Classic' },
@@ -25,33 +33,69 @@ const TEMPLATE_OPTIONS: readonly { id: ResumeTemplateId; label: string }[] = [
   { id: 'executive', label: 'Executive' },
 ]
 
+const COMPANY_TYPE_OPTIONS: readonly { id: CompanyTier; label: string }[] = [
+  { id: 'tier1_mnc', label: 'Tier-1 / MNC' },
+  { id: 'tier2_midsize', label: 'Tier-2 / Mid-size' },
+  { id: 'tier3_local', label: 'Tier-3 / Local & SME' },
+  { id: 'startup', label: 'Startups' },
+]
+
+const WORK_MODE_OPTIONS: readonly { id: WorkModeFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'remote', label: 'Remote' },
+  { id: 'hybrid', label: 'Hybrid' },
+  { id: 'onsite', label: 'On-site' },
+]
+
+const EXPERIENCE_OPTIONS: readonly {
+  id: ExperienceLevelFilter
+  label: string
+}[] = [
+  { id: 'all', label: 'All' },
+  { id: 'intern', label: 'Intern' },
+  { id: 'fresher', label: 'Fresher / Entry-level' },
+  { id: '0-2', label: '0–2 yrs' },
+  { id: '2-5', label: '2–5 yrs' },
+  { id: 'senior', label: 'Senior' },
+]
+
+const JOB_TYPE_OPTIONS: readonly { id: JobTypeFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'full-time', label: 'Full-time' },
+  { id: 'part-time', label: 'Part-time' },
+  { id: 'internship', label: 'Internship' },
+  { id: 'contract', label: 'Contract' },
+]
+
+const DEFAULT_JOB_FILTERS: JobSearchFilters = {
+  role: '',
+  companyTypes: [],
+  workMode: 'all',
+  experienceLevel: 'all',
+  jobType: 'all',
+}
+
+const COMPANY_TIER_BADGE_STYLES: Record<CompanyTier, string> = {
+  tier1_mnc: 'border-indigo-200/80 bg-indigo-50/80 text-indigo-700',
+  tier2_midsize: 'border-sky-200/80 bg-sky-50/80 text-sky-700',
+  tier3_local: 'border-emerald-200/80 bg-emerald-50/80 text-emerald-700',
+  startup: 'border-amber-200/80 bg-amber-50/80 text-amber-800',
+}
+
+const COMPANY_TIER_DEFAULT_LABELS: Record<CompanyTier, string> = {
+  tier1_mnc: 'Tier-1 / MNC',
+  tier2_midsize: 'Tier-2 / Mid-size',
+  tier3_local: 'Tier-3 / Local',
+  startup: 'Startup',
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test((url || '').trim())
+}
+
 const API_BASE_URL = (
   import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000'
 ).replace(/\/+$/, '')
-
-const LOCATION_PRESETS = [
-  'Remote',
-  'Hybrid',
-  'Chennai',
-  'Bengaluru',
-  'Hyderabad',
-  'Mumbai',
-  'Pune',
-  'Delhi NCR',
-  'Noida',
-  'Gurugram',
-  'Coimbatore',
-  'Madurai',
-  'Kochi',
-  'Kolkata',
-  'Ahmedabad',
-  'India',
-  'Berlin',
-  'London',
-  'Singapore',
-  'Dubai',
-  'United States',
-] as const
 
 interface LocationAutocompleteProps {
   value: string
@@ -110,16 +154,15 @@ function LocationAutocomplete({ value, onChange }: LocationAutocompleteProps) {
 
   const filtered = useMemo(() => {
     const query = trimmedQuery.toLowerCase()
-    const presetMatches = query
-      ? LOCATION_PRESETS.filter((loc) => loc.toLowerCase().includes(query))
-      : [...LOCATION_PRESETS]
+    const baseOptions =
+      !query || 'remote'.startsWith(query) ? ['Remote'] : []
 
     if (trimmedQuery.length < 2 || remoteState.query !== trimmedQuery) {
-      return presetMatches
+      return baseOptions
     }
 
-    const merged: string[] = [...presetMatches]
-    const seen = new Set(presetMatches.map((item) => item.toLowerCase()))
+    const merged: string[] = [...baseOptions]
+    const seen = new Set(baseOptions.map((item) => item.toLowerCase()))
     for (const suggestion of remoteState.items) {
       const key = suggestion.toLowerCase()
       if (!seen.has(key)) {
@@ -216,7 +259,7 @@ function LocationAutocomplete({ value, onChange }: LocationAutocompleteProps) {
   }
 
   return (
-    <div ref={containerRef} className="relative min-w-[140px] flex-1">
+    <div ref={containerRef} className="relative min-w-0 flex-1">
       <MapPin
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-slate-400"
         aria-hidden="true"
@@ -253,9 +296,24 @@ function LocationAutocomplete({ value, onChange }: LocationAutocompleteProps) {
           setHighlightedIndex(-1)
         }}
         onKeyDown={handleKeyDown}
-        placeholder="Location (e.g. Bengaluru, Chennai, Remote)"
-        className="w-full rounded-md border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs text-slate-900 transition-[border-color,box-shadow] duration-150 placeholder:text-slate-400 focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+        placeholder="Any city, state, country, or Remote"
+        className="w-full rounded-md border border-slate-200 bg-white py-1.5 pr-8 pl-8 text-xs text-slate-900 transition-[border-color,box-shadow] duration-150 placeholder:truncate placeholder:text-slate-400 focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
       />
+
+      {value.trim() && (
+        <button
+          type="button"
+          onClick={() => {
+            onChange('')
+            setOpen(false)
+            setHighlightedIndex(-1)
+          }}
+          aria-label="Clear location"
+          className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+        >
+          <X className="size-3" aria-hidden="true" />
+        </button>
+      )}
 
       {showDropdown && (
         <ul
@@ -392,9 +450,13 @@ interface ResumeBuilderPaneProps {
   onExportPng?: () => void
   jobs?: JobOpportunity[]
   isResearchingJobs?: boolean
+  hasSearchedJobs?: boolean
   jobsError?: string | null
   jobLocation?: string
+  jobFilters?: JobSearchFilters
   onChangeJobLocation?: (value: string) => void
+  onChangeJobFilters?: (next: JobSearchFilters) => void
+  onResetJobFilters?: () => void
   onFindMatchingJobs?: () => void
   onTailorJob?: (job: JobOpportunity) => void
   template?: ResumeTemplateId
@@ -416,17 +478,37 @@ export function ResumeBuilderPane({
   onExportPng,
   jobs = [],
   isResearchingJobs = false,
+  hasSearchedJobs = false,
   jobsError = null,
   jobLocation = '',
+  jobFilters = DEFAULT_JOB_FILTERS,
   onChangeJobLocation,
+  onChangeJobFilters,
+  onResetJobFilters,
   onFindMatchingJobs,
   onTailorJob,
   template = 'classic',
   onTemplateChange,
 }: ResumeBuilderPaneProps) {
   const [internalActiveTab, setInternalActiveTab] = useState<BuilderTab>('page')
+  const [filtersOpen, setFiltersOpen] = useState(true)
   const activeTab = controlledActiveTab ?? internalActiveTab
   const activeTemplate: ResumeTemplateId = template
+
+  const activeFilterCount =
+    jobFilters.companyTypes.length +
+    (jobFilters.workMode !== 'all' ? 1 : 0) +
+    (jobFilters.experienceLevel !== 'all' ? 1 : 0) +
+    (jobFilters.jobType !== 'all' ? 1 : 0)
+
+  function toggleCompanyType(tier: CompanyTier) {
+    if (!onChangeJobFilters) return
+    const exists = jobFilters.companyTypes.includes(tier)
+    const nextTypes = exists
+      ? jobFilters.companyTypes.filter((item) => item !== tier)
+      : [...jobFilters.companyTypes, tier]
+    onChangeJobFilters({ ...jobFilters, companyTypes: nextTypes })
+  }
 
   function setActiveTab(nextTab: BuilderTab) {
     if (controlledActiveTab === undefined) {
@@ -525,11 +607,6 @@ export function ResumeBuilderPane({
       )
     }
   }
-
-  const atsLines = useMemo(
-    () => buildAtsXrayLines(resume, bullets),
-    [resume, bullets],
-  )
 
   const canEdit = Boolean(onResumeChange)
 
@@ -636,7 +713,7 @@ export function ResumeBuilderPane({
     resume.education.length > 0
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    const order: BuilderTab[] = ['page', 'xray', 'jobs']
+    const order: BuilderTab[] = ['page', 'jobs']
     const currentIndex = order.indexOf(activeTab)
     if (event.key === 'ArrowRight') {
       event.preventDefault()
@@ -693,22 +770,6 @@ export function ResumeBuilderPane({
             }`}
           >
             Page View
-          </button>
-
-          <button
-            id="tab-ats-xray"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'xray'}
-            onClick={() => setActiveTab('xray')}
-            onKeyDown={handleTabKeyDown}
-            className={`relative shrink-0 whitespace-nowrap pb-2.5 text-xs font-semibold transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
-              activeTab === 'xray'
-                ? 'text-cora-slate after:absolute after:inset-x-0 after:bottom-0 after:border-b-2 after:border-cora-indigo'
-                : 'text-slate-500 hover:text-cora-slate'
-            }`}
-          >
-            ATS X-Ray
           </button>
 
           <button
@@ -1341,44 +1402,6 @@ export function ResumeBuilderPane({
           </article>
         </div>
 
-        {/* ATS X-Ray Panel */}
-        <div
-          role="tabpanel"
-          aria-labelledby="tab-ats-xray"
-          hidden={activeTab !== 'xray'}
-          className="no-print cora-panel-in"
-        >
-          <div className="rounded-xl border border-slate-800 bg-cora-slate p-5 text-slate-100">
-            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-              <span className="font-mono text-xs font-semibold text-emerald-400">
-                ATS X-RAY · RAW LINEAR PARSER STREAM
-              </span>
-              <span className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-                SINGLE-COLUMN SAFE
-              </span>
-            </div>
-
-            <div className="space-y-1 overflow-x-auto font-mono text-xs leading-relaxed">
-              {atsLines.map((line, index) => (
-                <div key={index} className="whitespace-pre-wrap">
-                  {line.tag ? (
-                    <span>
-                      <span className="mr-2 font-semibold text-cora-emerald">
-                        [{line.tag}]
-                      </span>
-                      <span className="text-white">{line.text}</span>
-                    </span>
-                  ) : line.text ? (
-                    <span className="text-slate-300">{line.text}</span>
-                  ) : (
-                    <span>&nbsp;</span>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
         {/* Jobs Panel */}
         <div
           role="tabpanel"
@@ -1406,23 +1429,216 @@ export function ResumeBuilderPane({
                   event.preventDefault()
                   onFindMatchingJobs?.()
                 }}
-                className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/90 bg-white p-3 shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
+                className="space-y-2.5 rounded-xl border border-slate-200/90 bg-white p-3 shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
               >
-                <LocationAutocomplete
-                  value={jobLocation}
-                  onChange={(nextValue) => onChangeJobLocation?.(nextValue)}
-                />
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="relative min-w-0">
+                    <Search
+                      className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Role or keywords"
+                      value={jobFilters.role}
+                      onChange={(event) =>
+                        onChangeJobFilters?.({
+                          ...jobFilters,
+                          role: event.target.value,
+                        })
+                      }
+                      placeholder="Role or keywords (e.g. Frontend Dev)"
+                      className="w-full rounded-md border border-slate-200 bg-white py-1.5 pr-8 pl-8 text-xs text-slate-900 transition-[border-color,box-shadow] duration-150 placeholder:truncate placeholder:text-slate-400 focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                    />
+                    {jobFilters.role.trim() && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeJobFilters?.({ ...jobFilters, role: '' })
+                        }
+                        aria-label="Clear role or keywords"
+                        className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                      >
+                        <X className="size-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
 
-                <button
-                  type="submit"
-                  disabled={isResearchingJobs}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-[color,background-color,transform] duration-150 hover:bg-slate-800 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none"
-                >
-                  <Briefcase className="size-3.5" aria-hidden="true" />
-                  <span>
-                    {isResearchingJobs ? 'Searching...' : 'Find Matching Jobs'}
-                  </span>
-                </button>
+                  <LocationAutocomplete
+                    value={jobLocation}
+                    onChange={(nextValue) => onChangeJobLocation?.(nextValue)}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-expanded={filtersOpen}
+                      aria-controls="cora-job-filters-panel"
+                      onClick={() => setFiltersOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                    >
+                      <SlidersHorizontal
+                        className="size-3 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <span>Filters</span>
+                      {activeFilterCount > 0 && (
+                        <span className="rounded bg-indigo-100 px-1 py-0 text-[10px] font-semibold tabular-nums text-indigo-700">
+                          {activeFilterCount}
+                        </span>
+                      )}
+                    </button>
+
+                    {activeFilterCount > 0 && onResetJobFilters && (
+                      <button
+                        type="button"
+                        onClick={onResetJobFilters}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                      >
+                        <RotateCcw className="size-3" aria-hidden="true" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isResearchingJobs}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-[color,background-color,transform] duration-150 hover:bg-slate-800 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none sm:w-auto"
+                  >
+                    <Briefcase className="size-3.5" aria-hidden="true" />
+                    <span>
+                      {isResearchingJobs ? 'Searching...' : 'Find Matching Jobs'}
+                    </span>
+                  </button>
+                </div>
+
+                {filtersOpen && (
+                  <div
+                    id="cora-job-filters-panel"
+                    className="space-y-2.5 border-t border-slate-100 pt-2.5"
+                  >
+                    <div>
+                      <p className="mb-1.5 text-[11px] font-medium text-slate-500">
+                        Company Tier / Type
+                      </p>
+                      <div
+                        role="group"
+                        aria-label="Filter by company tier"
+                        className="flex flex-wrap gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={jobFilters.companyTypes.length === 0}
+                          onClick={() =>
+                            onChangeJobFilters?.({
+                              ...jobFilters,
+                              companyTypes: [],
+                            })
+                          }
+                          className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none ${
+                            jobFilters.companyTypes.length === 0
+                              ? 'border-slate-900 bg-slate-900 text-white'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900'
+                          }`}
+                        >
+                          All
+                        </button>
+                        {COMPANY_TYPE_OPTIONS.map((option) => {
+                          const selected = jobFilters.companyTypes.includes(
+                            option.id,
+                          )
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() => toggleCompanyType(option.id)}
+                              className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none ${
+                                selected
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900'
+                              }`}
+                            >
+                              {option.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <label className="block">
+                        <span className="mb-1 block text-[11px] font-medium text-slate-500">
+                          Work Mode
+                        </span>
+                        <select
+                          value={jobFilters.workMode}
+                          onChange={(event) =>
+                            onChangeJobFilters?.({
+                              ...jobFilters,
+                              workMode: event.target.value as WorkModeFilter,
+                            })
+                          }
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 transition-colors focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                        >
+                          {WORK_MODE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1 block text-[11px] font-medium text-slate-500">
+                          Experience Level
+                        </span>
+                        <select
+                          value={jobFilters.experienceLevel}
+                          onChange={(event) =>
+                            onChangeJobFilters?.({
+                              ...jobFilters,
+                              experienceLevel: event.target
+                                .value as ExperienceLevelFilter,
+                            })
+                          }
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 transition-colors focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                        >
+                          {EXPERIENCE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1 block text-[11px] font-medium text-slate-500">
+                          Job Type
+                        </span>
+                        <select
+                          value={jobFilters.jobType}
+                          onChange={(event) =>
+                            onChangeJobFilters?.({
+                              ...jobFilters,
+                              jobType: event.target.value as JobTypeFilter,
+                            })
+                          }
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 transition-colors focus:border-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                        >
+                          {JOB_TYPE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </form>
 
               {jobsError && (
@@ -1438,100 +1654,203 @@ export function ResumeBuilderPane({
                 <div
                   role="status"
                   aria-live="polite"
-                  className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-white p-8"
+                  className="space-y-3"
                 >
                   <span className="visually-hidden">Finding matching jobs</span>
-                  <div className="flex items-center gap-1.5" aria-hidden="true">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 motion-reduce:animate-none" />
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 [animation-delay:150ms] motion-reduce:animate-none" />
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-400 [animation-delay:300ms] motion-reduce:animate-none" />
-                  </div>
+                  {[0, 1, 2].map((skeletonIdx) => (
+                    <div
+                      key={skeletonIdx}
+                      aria-hidden="true"
+                      className="animate-pulse rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)] motion-reduce:animate-none"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="h-4 w-2/3 rounded bg-slate-200" />
+                          <div className="flex gap-2">
+                            <div className="h-3 w-28 rounded bg-slate-100" />
+                            <div className="h-3 w-16 rounded bg-slate-100" />
+                          </div>
+                        </div>
+                        <div className="h-5 w-20 shrink-0 rounded-md bg-slate-100" />
+                      </div>
+                      <div className="mt-3 h-3 w-full rounded bg-slate-100" />
+                      <div className="mt-1.5 h-3 w-5/6 rounded bg-slate-100" />
+                      <div className="mt-3 flex gap-1.5">
+                        <div className="h-5 w-14 rounded-md bg-slate-100" />
+                        <div className="h-5 w-16 rounded-md bg-slate-100" />
+                        <div className="h-5 w-12 rounded-md bg-slate-100" />
+                      </div>
+                      <div className="mt-3.5 flex items-center justify-between border-t border-slate-100 pt-3">
+                        <div className="h-4 w-28 rounded bg-slate-100" />
+                        <div className="h-7 w-24 rounded-md bg-slate-100" />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : jobs.length === 0 ? (
                 <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-white px-6 py-10 text-center">
                   <p className="text-xs font-medium text-slate-700">
-                    Ready to match roles against your resume
+                    {hasSearchedJobs
+                      ? 'No jobs matched those filters'
+                      : 'Ready to match roles against your resume'}
                   </p>
                   <p className="mt-1 max-w-xs text-xs text-slate-400">
-                    Click &ldquo;Find Matching Jobs&rdquo; above to surface
-                    fitting roles, matched skills, and gaps to tailor for.
+                    {hasSearchedJobs
+                      ? 'Try broadening your company tiers, work mode, or location and search again.'
+                      : 'Enter any city worldwide (or Remote), adjust filters, and click “Find Matching Jobs” to see Tier-1, Tier-2, Tier-3, and Startup roles.'}
                   </p>
+                  {hasSearchedJobs && activeFilterCount > 0 && onResetJobFilters && (
+                    <button
+                      type="button"
+                      onClick={onResetJobFilters}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                    >
+                      <RotateCcw className="size-3" aria-hidden="true" />
+                      <span>Reset filters</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {jobs.map((job, idx) => (
-                    <article
-                      key={`${job.title}-${job.company}-${idx}`}
-                      className="rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-slate-300 hover:shadow-[0_4px_14px_rgba(15,23,42,0.06)] motion-reduce:transition-none"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-semibold text-slate-900">
-                            {job.title}
-                          </h3>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            {job.company} · {job.location}
-                          </p>
+                  {jobs.map((job, idx) => {
+                    const tierKey: CompanyTier =
+                      job.company_type ?? 'tier2_midsize'
+                    const tierLabel =
+                      job.company_type_label ||
+                      COMPANY_TIER_DEFAULT_LABELS[tierKey]
+                    const tierBadgeStyle = COMPANY_TIER_BADGE_STYLES[tierKey]
+                    const isDirectLink = job.link_type === 'direct'
+                    const safeUrl = isSafeHttpUrl(job.apply_url)
+                    const applyLabel = isDirectLink
+                      ? 'Apply'
+                      : 'Search & Apply'
+                    const applySourceHint = isDirectLink
+                      ? 'Direct posting'
+                      : job.apply_source
+                        ? `via ${job.apply_source}`
+                        : null
+
+                    return (
+                      <article
+                        key={`${job.title}-${job.company}-${idx}`}
+                        className="rounded-xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-slate-300 hover:shadow-[0_4px_14px_rgba(15,23,42,0.06)] motion-reduce:transition-none"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-semibold text-slate-900">
+                              {job.title}
+                            </h3>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                              <span className="font-medium text-slate-800">
+                                {job.company}
+                              </span>
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${tierBadgeStyle}`}
+                              >
+                                {tierLabel}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+                              <span className="inline-flex items-center gap-1">
+                                <MapPin
+                                  className="size-3 shrink-0 text-slate-400"
+                                  aria-hidden="true"
+                                />
+                                <span>{job.location}</span>
+                              </span>
+                              {job.work_mode && (
+                                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                  {job.work_mode}
+                                </span>
+                              )}
+                              {job.job_type && (
+                                <span className="text-slate-400">
+                                  {job.job_type}
+                                </span>
+                              )}
+                              {job.experience_level && (
+                                <span className="text-slate-400">
+                                  · {job.experience_level}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <span className="shrink-0 rounded-md border border-indigo-200/80 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-indigo-700">
+                            {job.match_score}% Match
+                          </span>
                         </div>
 
-                        <span className="shrink-0 rounded-md border border-indigo-200/80 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-indigo-700">
-                          {job.match_score}% Match
-                        </span>
-                      </div>
+                        <p className="mt-2.5 text-xs leading-relaxed text-slate-600">
+                          {job.reason}
+                        </p>
 
-                      <p className="mt-2 text-xs leading-relaxed text-slate-600">
-                        {job.reason}
-                      </p>
-
-                      {(job.matching_skills.length > 0 ||
-                        job.missing_skills.length > 0) && (
-                        <div className="mt-3 flex flex-wrap gap-1.5">
-                          {job.matching_skills.map((skill) => (
-                            <span
-                              key={`match-${skill}`}
-                              className="rounded-md border border-emerald-200/70 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
-                            >
-                              {skill}
-                            </span>
-                          ))}
-                          {job.missing_skills.map((skill) => (
-                            <span
-                              key={`miss-${skill}`}
-                              className="rounded-md border border-amber-200/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
-                            >
-                              + {skill}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
-                        <a
-                          href={job.apply_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded text-xs font-semibold text-[#4F46E5] transition-colors duration-150 hover:text-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
-                        >
-                          <span>Search &amp; Apply</span>
-                          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                        </a>
-
-                        {onTailorJob && (
-                          <button
-                            type="button"
-                            onClick={() => onTailorJob(job)}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
-                          >
-                            <Sparkles
-                              className="size-3 text-indigo-500"
-                              aria-hidden="true"
-                            />
-                            <span>Tailor Resume</span>
-                          </button>
+                        {(job.matching_skills.length > 0 ||
+                          job.missing_skills.length > 0) && (
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            {job.matching_skills.map((skill) => (
+                              <span
+                                key={`match-${skill}`}
+                                className="rounded-md border border-emerald-200/70 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+                              >
+                                {skill}
+                              </span>
+                            ))}
+                            {job.missing_skills.map((skill) => (
+                              <span
+                                key={`miss-${skill}`}
+                                className="rounded-md border border-amber-200/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                              >
+                                + {skill}
+                              </span>
+                            ))}
+                          </div>
                         )}
-                      </div>
-                    </article>
-                  ))}
+
+                        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {safeUrl ? (
+                              <a
+                                href={job.apply_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded text-xs font-semibold text-[#4F46E5] transition-colors duration-150 hover:text-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                              >
+                                <span>{applyLabel}</span>
+                                <ArrowUpRight
+                                  className="size-3.5"
+                                  aria-hidden="true"
+                                />
+                              </a>
+                            ) : (
+                              <span className="text-xs text-slate-400">
+                                Link unavailable
+                              </span>
+                            )}
+                            {applySourceHint && safeUrl && (
+                              <span className="text-[11px] text-slate-400">
+                                {applySourceHint}
+                              </span>
+                            )}
+                          </div>
+
+                          {onTailorJob && (
+                            <button
+                              type="button"
+                              onClick={() => onTailorJob(job)}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                            >
+                              <Sparkles
+                                className="size-3 text-indigo-500"
+                                aria-hidden="true"
+                              />
+                              <span>Tailor Resume</span>
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    )
+                  })}
                 </div>
               )}
             </div>

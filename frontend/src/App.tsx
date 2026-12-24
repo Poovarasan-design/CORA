@@ -16,6 +16,7 @@ import {
   type BuilderTab,
   ResumeBuilderPane,
 } from './components/ResumeBuilderPane'
+import { computeAtsScore } from './lib/atsScore'
 import { supabase } from './lib/supabase'
 import {
   buildExportBaseName,
@@ -34,12 +35,21 @@ import type {
   ChatMessage,
   CompanyPlaybookId,
   JobOpportunity,
+  JobSearchFilters,
   ResumeDocument,
   ResumeEntry,
   ResumeSectionKey,
   ResumeTemplateId,
   VerifiedBullet,
 } from './types/cora'
+
+const DEFAULT_JOB_FILTERS: JobSearchFilters = {
+  role: '',
+  companyTypes: [],
+  workMode: 'all',
+  experienceLevel: 'all',
+  jobType: 'all',
+}
 
 const CHAT_HISTORY_STORAGE_KEY = 'cora.chat_history.v1'
 const LIBRARY_ITEMS_STORAGE_KEY = 'cora.library_items.v1'
@@ -415,8 +425,11 @@ export function App() {
   const [exportError, setExportError] = useState<string | null>(null)
   const [jobs, setJobs] = useState<JobOpportunity[]>([])
   const [isResearchingJobs, setIsResearchingJobs] = useState(false)
+  const [hasSearchedJobs, setHasSearchedJobs] = useState(false)
   const [jobsError, setJobsError] = useState<string | null>(null)
   const [jobLocation, setJobLocation] = useState('')
+  const [jobFilters, setJobFilters] =
+    useState<JobSearchFilters>(DEFAULT_JOB_FILTERS)
   const [template, setTemplate] = useState<ResumeTemplateId>('classic')
   const [activeTab, setActiveTab] = useState<BuilderTab>('page')
   const [mobileView, setMobileView] = useState<'chat' | 'resume'>('chat')
@@ -438,6 +451,7 @@ export function App() {
   const hoverPreviewTimerRef = useRef<number | null>(null)
   const previousUserIdRef = useRef<string | null>(null)
   const mobileViewRef = useRef<'chat' | 'resume'>('chat')
+  const jobRoleEditedRef = useRef(false)
 
   const [chatHistory, setChatHistory] = useState<ChatHistoryItem[]>(() =>
     readStorageArray<ChatHistoryItem>(CHAT_HISTORY_STORAGE_KEY),
@@ -471,6 +485,11 @@ export function App() {
     customBullets,
     attachedFileName,
   ])
+
+  const atsScore = useMemo(
+    () => computeAtsScore(liveResumeData.resume, liveResumeData.bullets),
+    [liveResumeData.resume, liveResumeData.bullets],
+  )
 
   const currentSessionState = useMemo<ResumeSessionState>(
     () => ({
@@ -602,8 +621,11 @@ export function App() {
         setExportError(null)
         setJobs([])
         setIsResearchingJobs(false)
+        setHasSearchedJobs(false)
         setJobsError(null)
         setJobLocation('')
+        setJobFilters(DEFAULT_JOB_FILTERS)
+        jobRoleEditedRef.current = false
         setTemplate('classic')
         setActiveTab('page')
         setMenuOpen(false)
@@ -989,8 +1011,11 @@ export function App() {
     setExportError(null)
     setJobs([])
     setIsResearchingJobs(false)
+    setHasSearchedJobs(false)
     setJobsError(null)
     setJobLocation('')
+    setJobFilters(DEFAULT_JOB_FILTERS)
+    jobRoleEditedRef.current = false
     setTemplate('classic')
     setActiveTab('page')
     setMobileView('chat')
@@ -1105,6 +1130,11 @@ export function App() {
     if (savedLoc && !jobLocation.trim()) {
       setJobLocation(savedLoc)
     }
+    const savedRole = resolvedResume.headline?.trim() ?? ''
+    if (savedRole) {
+      jobRoleEditedRef.current = false
+      setJobFilters((prev) => ({ ...prev, role: savedRole }))
+    }
     setActiveLibraryId(target.id)
     setActiveTab('page')
     setHasUnseenResumeUpdate(false)
@@ -1174,6 +1204,23 @@ export function App() {
     }
   }
 
+  function handleChangeJobFilters(next: JobSearchFilters) {
+    if (next.role !== jobFilters.role) {
+      jobRoleEditedRef.current = true
+    }
+    setJobFilters(next)
+  }
+
+  function handleResetJobFilters() {
+    setJobFilters((prev) => ({
+      ...prev,
+      companyTypes: [],
+      workMode: 'all',
+      experienceLevel: 'all',
+      jobType: 'all',
+    }))
+  }
+
   async function handleResearchJobs() {
     if (isResearchingJobs) return
     setJobsError(null)
@@ -1190,6 +1237,11 @@ export function App() {
             bullets: liveResumeData.bullets,
           },
           location: jobLocation.trim() || undefined,
+          role: jobFilters.role.trim() || undefined,
+          company_types: jobFilters.companyTypes,
+          work_mode: jobFilters.workMode,
+          experience_level: jobFilters.experienceLevel,
+          job_type: jobFilters.jobType,
         }),
       })
 
@@ -1208,9 +1260,8 @@ export function App() {
       const data = (await response.json()) as ResearchJobsApiResponse
       const nextJobs = Array.isArray(data.jobs) ? data.jobs : []
       setJobs(nextJobs)
-      if (nextJobs.length > 0) {
-        setActiveTab('jobs')
-      }
+      setHasSearchedJobs(true)
+      setActiveTab('jobs')
     } catch {
       setJobsError(
         `Unable to reach backend at ${API_BASE_URL} to research jobs.`,
@@ -1221,13 +1272,30 @@ export function App() {
   }
 
   function handleTailorJob(job: JobOpportunity) {
+    const metaParts = [
+      job.company_type_label,
+      job.location,
+      job.work_mode,
+      job.job_type,
+      job.experience_level,
+    ].filter(Boolean)
+    const metaText = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : ''
+    const matchedText =
+      job.matching_skills.length > 0
+        ? ` My matching skills: ${job.matching_skills.join(', ')}.`
+        : ''
     const missingText =
       job.missing_skills.length > 0
-        ? ` The listing also mentions ${job.missing_skills.join(', ')}—ask me if I have experience with any of them so we can weave verified details in.`
+        ? ` Missing skills mentioned: ${job.missing_skills.join(', ')}—ask me if I have experience with any of them so we can weave verified details in.`
         : ''
-    void handleSendMessage(
-      `Help me tailor my resume for ${job.title} at ${job.company}.${missingText}`,
-    )
+    const prompt = `Help me tailor my resume for ${job.title} at ${job.company}${metaText}.${matchedText}${missingText}`
+
+    setMobileView('chat')
+    if (isDrafting) {
+      setDraftInput(prompt)
+      return
+    }
+    void handleSendMessage(prompt)
   }
 
   function handleContinueAsGuest() {
@@ -1445,8 +1513,15 @@ export function App() {
       if (returnedLocation && returnedLocation !== sentJobLocation) {
         setJobLocation(returnedLocation)
       }
+      const parsedHeadline = syncedResumeData.resume.headline.trim()
+      if (parsedHeadline && !jobRoleEditedRef.current) {
+        setJobFilters((prev) =>
+          prev.role === parsedHeadline ? prev : { ...prev, role: parsedHeadline },
+        )
+      }
       if (Array.isArray(data.jobs) && data.jobs.length > 0) {
         setJobs(data.jobs)
+        setHasSearchedJobs(true)
         setActiveTab('jobs')
       }
     } catch (error) {
@@ -1652,6 +1727,11 @@ export function App() {
       if (!jobLocation.trim() && parsedLocation) {
         setJobLocation(parsedLocation)
       }
+      const parsedHeadline = nextResumeData.resume.headline.trim()
+      if (parsedHeadline) {
+        jobRoleEditedRef.current = false
+        setJobFilters((prev) => ({ ...prev, role: parsedHeadline }))
+      }
 
       const nextFileItem: LibraryItem = {
         id: fileLibId,
@@ -1766,6 +1846,14 @@ export function App() {
     setActiveChatId(null)
     setActiveLibraryId(null)
     setHasUserActivity(false)
+    const sampleRole = buildLiveResumeData({
+      ...nextState,
+      uploadedFileName: null,
+    }).resume.headline.trim()
+    if (sampleRole) {
+      jobRoleEditedRef.current = false
+      setJobFilters((prev) => ({ ...prev, role: sampleRole }))
+    }
     triggerSectionHighlight('experience')
     if (mobileView === 'chat') {
       setHasUnseenResumeUpdate(true)
@@ -1955,6 +2043,7 @@ export function App() {
         userInitial={userInitial}
         userDisplayName={userDisplayName}
         isMenuOpen={menuOpen}
+        atsScore={atsScore}
         onOpenMenu={() => setMenuOpen(true)}
         onSignOut={() => void handleSignOut()}
         onNewSession={handleNewChat}
@@ -2014,21 +2103,26 @@ export function App() {
           />
         </div>
 
-        <p className="mt-1 truncate text-center text-[11px] leading-4">
-          {mobileView === 'chat' ? (
-            hasUnseenResumeUpdate ? (
-              <span className="font-medium text-[#4F46E5]">
-                Updated! Tap Resume to view changes
-              </span>
+        <div className="mt-1 flex items-center justify-center gap-2 text-[11px] leading-4">
+          <span className="inline-flex shrink-0 items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wide text-slate-700 uppercase tabular-nums sm:hidden">
+            ATS SCORE: {atsScore.hasContent ? `${atsScore.overall}%` : '--'}
+          </span>
+          <p className="truncate text-center">
+            {mobileView === 'chat' ? (
+              hasUnseenResumeUpdate ? (
+                <span className="font-medium text-[#4F46E5]">
+                  Updated! Tap Resume to view changes
+                </span>
+              ) : (
+                <span className="text-slate-500">
+                  Switch to Resume to view live updates &amp; Jobs
+                </span>
+              )
             ) : (
-              <span className="text-slate-500">
-                Switch to Resume to view live updates, ATS X-Ray &amp; Jobs
-              </span>
-            )
-          ) : (
-            <span className="text-slate-400">Tap Chat to keep editing</span>
-          )}
-        </p>
+              <span className="text-slate-400">Tap Chat to keep editing</span>
+            )}
+          </p>
+        </div>
 
         {exportError && (
           <p role="alert" className="mt-1 text-center text-[11px] text-rose-600">
@@ -2090,9 +2184,13 @@ export function App() {
               onExportPng={() => void handleExportPng()}
               jobs={jobs}
               isResearchingJobs={isResearchingJobs}
+              hasSearchedJobs={hasSearchedJobs}
               jobsError={jobsError}
               jobLocation={jobLocation}
+              jobFilters={jobFilters}
               onChangeJobLocation={setJobLocation}
+              onChangeJobFilters={handleChangeJobFilters}
+              onResetJobFilters={handleResetJobFilters}
               onFindMatchingJobs={() => void handleResearchJobs()}
               onTailorJob={handleTailorJob}
               template={template}

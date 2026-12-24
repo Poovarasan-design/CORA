@@ -5,6 +5,7 @@ import {
   useState,
 } from 'react'
 import { LogOut, Menu, Plus, X } from 'lucide-react'
+import type { AtsScoreBreakdown } from '../lib/atsScore'
 import { AuthForm } from './AuthForm'
 import { CoraLogo } from './CoraLogo'
 
@@ -13,6 +14,7 @@ interface NavbarProps {
   userInitial?: string
   userDisplayName?: string | null
   isMenuOpen?: boolean
+  atsScore?: AtsScoreBreakdown
   onOpenMenu?: () => void
   onSignOut: () => void
   onNewSession: () => void
@@ -23,15 +25,19 @@ export function Navbar({
   userInitial = 'C',
   userDisplayName = null,
   isMenuOpen = false,
+  atsScore,
   onOpenMenu,
   onSignOut,
   onNewSession,
 }: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false)
+  const [atsOpen, setAtsOpen] = useState(false)
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [modalKey, setModalKey] = useState(0)
 
   const menuContainerRef = useRef<HTMLDivElement>(null)
+  const atsContainerRef = useRef<HTMLDivElement>(null)
+  const atsTriggerRef = useRef<HTMLButtonElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const signInButtonRef = useRef<HTMLButtonElement>(null)
@@ -63,6 +69,33 @@ export function Navbar({
       document.removeEventListener('keydown', handleEscape)
     }
   }, [menuOpen])
+
+  useEffect(() => {
+    if (!atsOpen) return
+
+    function handleClickOutside(event: MouseEvent) {
+      if (
+        atsContainerRef.current &&
+        !atsContainerRef.current.contains(event.target as Node)
+      ) {
+        setAtsOpen(false)
+      }
+    }
+
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setAtsOpen(false)
+        atsTriggerRef.current?.focus()
+      }
+    }
+
+    document.addEventListener('mousedown', handleClickOutside)
+    document.addEventListener('keydown', handleEscape)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
+  }, [atsOpen])
 
   useEffect(() => {
     if (!authModalOpen) return
@@ -182,7 +215,91 @@ export function Navbar({
             </span>
           </a>
 
-          <div className="flex items-center">
+          <div className="flex items-center gap-2.5">
+            {atsScore && (
+              <div ref={atsContainerRef} className="relative hidden sm:block">
+                <button
+                  ref={atsTriggerRef}
+                  type="button"
+                  aria-expanded={atsOpen}
+                  aria-controls="cora-ats-score-popover"
+                  onClick={() => setAtsOpen((prev) => !prev)}
+                  title="View ATS score breakdown"
+                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-medium tracking-wide text-slate-700 uppercase tabular-nums transition-colors duration-150 hover:border-slate-300 hover:bg-white focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                >
+                  <span>
+                    ATS SCORE:{' '}
+                    <span
+                      className={
+                        atsScore.hasContent && atsScore.overall >= 75
+                          ? 'font-semibold text-emerald-700'
+                          : atsScore.hasContent
+                            ? 'font-semibold text-slate-900'
+                            : 'text-slate-400'
+                      }
+                    >
+                      {atsScore.hasContent ? `${atsScore.overall}%` : '--'}
+                    </span>
+                  </span>
+                </button>
+
+                {atsOpen && (
+                  <div
+                    id="cora-ats-score-popover"
+                    role="dialog"
+                    aria-label="ATS score breakdown"
+                    className="cora-menu-in origin-top-right absolute top-full right-0 mt-1.5 w-60 rounded-lg border border-slate-200 bg-white p-3 shadow-sm"
+                  >
+                    <div className="flex items-baseline justify-between gap-2 border-b border-slate-100 pb-2">
+                      <span className="font-mono text-[11px] font-semibold tracking-wide text-slate-800 uppercase">
+                        ATS Breakdown
+                      </span>
+                      <span className="font-mono text-[11px] font-medium text-slate-500 tabular-nums">
+                        {atsScore.hasContent
+                          ? `${atsScore.overall}/100`
+                          : 'No data'}
+                      </span>
+                    </div>
+
+                    <div className="mt-2.5 space-y-2">
+                      {[
+                        { label: 'Keywords', value: atsScore.keywords },
+                        { label: 'Formatting', value: atsScore.formatting },
+                        { label: 'Impact', value: atsScore.impact },
+                      ].map((metric) => (
+                        <div key={metric.label}>
+                          <div className="flex items-center justify-between font-mono text-[11px]">
+                            <span className="text-slate-600">{metric.label}</span>
+                            <span className="font-medium text-slate-900 tabular-nums">
+                              {atsScore.hasContent ? `${metric.value}%` : '--'}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              style={{
+                                width: `${atsScore.hasContent ? metric.value : 0}%`,
+                              }}
+                              className={`h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none ${
+                                metric.value >= 75
+                                  ? 'bg-[#10B981]'
+                                  : 'bg-slate-900'
+                              }`}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <p className="mt-2.5 border-t border-slate-100 pt-2 text-[11px] text-slate-500">
+                      {atsScore.hasContent
+                        ? `${atsScore.label} · Single-column safe`
+                        : 'Add skills, role, or upload a PDF to compute your live score.'}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {!isSignedIn ? (
               <button
                 ref={signInButtonRef}
