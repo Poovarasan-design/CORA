@@ -9,6 +9,11 @@ export type ResumeSectionKey =
   | 'projects'
   | 'education'
 
+export type ToolkitToolId =
+  | 'cover_letter'
+  | 'linkedin_optimizer'
+  | 'career_roadmap'
+
 export interface CompanyPlaybook {
   id: CompanyPlaybookId
   name: string
@@ -18,6 +23,66 @@ export interface CompanyPlaybook {
   guidance: string
 }
 
+export type RoadmapTaskType = 'learn' | 'practice' | 'project'
+
+export interface RoadmapTask {
+  id: string
+  title: string
+  detail: string
+  type: RoadmapTaskType
+}
+
+export interface RoadmapPhase {
+  phase_title: string
+  goal: string
+  tasks: RoadmapTask[]
+}
+
+export interface RoadmapProject {
+  title: string
+  tech_stack: string[]
+  description: string
+  highlights: string[]
+}
+
+export interface CareerRoadmapData {
+  target_role: string
+  timeline: string
+  summary: string
+  existing_skills: string[]
+  missing_skills: string[]
+  phases: RoadmapPhase[]
+  recommended_projects: RoadmapProject[]
+}
+
+export type PortfolioDesignStyle =
+  | 'minimal_clean'
+  | 'developer_dark'
+  | 'editorial_serif'
+  | 'grand_animated'
+
+export interface PortfolioDetailsInput {
+  name: string
+  targetRole: string
+  bio: string
+  skills: string
+  projects: string
+  email: string
+  github: string
+  linkedin: string
+}
+
+export interface PortfolioFile {
+  name: string
+  language: 'html' | 'css' | 'javascript' | string
+  content: string
+}
+
+export interface PortfolioFilesResponse {
+  files: PortfolioFile[]
+  summary: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'assistant' | 'user'
@@ -25,6 +90,10 @@ export interface ChatMessage {
   followUps?: string[]
   statusLabel?: string
   attachedFileName?: string
+  attachedImagePreviewUrl?: string
+  activeTool?: ToolkitToolId
+  roadmapId?: string
+  roadmapData?: CareerRoadmapData
 }
 
 export interface VerifiedBullet {

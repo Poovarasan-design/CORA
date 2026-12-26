@@ -8,12 +8,14 @@ from langgraph.graph import add_messages
 
 ResumeSection = Literal["summary", "skills", "experience", "projects", "education"]
 ResumeTemplate = Literal["classic", "modern", "minimal", "executive"]
+ToolkitTool = Literal["cover_letter", "linkedin_optimizer", "career_roadmap"]
 CoraAction = Literal[
     "chat",
     "lock_fact",
     "edit_resume",
     "job_researcher",
     "change_template",
+    "career_roadmap",
 ]
 
 
@@ -33,6 +35,10 @@ class CoraState(TypedDict):
     should_chain_jobs: bool
     template: ResumeTemplate
     template_changed: bool
+    active_tool: ToolkitTool | None
+    requested_tool: str | None
+    image_attachment: tuple[bytes, str] | None
+    roadmap_data: dict[str, Any] | None
 
 
 def trim_messages(messages: list[Any], limit: int = 10) -> list[dict[str, str]]:

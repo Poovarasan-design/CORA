@@ -16,9 +16,11 @@ from graph.state import (
     CoraState,
     ResumeSection,
     ResumeTemplate,
+    ToolkitTool,
     trim_messages,
 )
 from services.cache import get_cached_json, set_cached_json
+from services.career_roadmap import generate_career_roadmap
 from services.job_researcher import (
     JobResearchError,
     build_jobs_cache_key,
@@ -29,12 +31,11 @@ from services.job_researcher import (
     set_memory_cached_jobs,
 )
 from services.llm import (
-    ROUTER_CHAT_MODEL,
-    SYNTHESIS_MODEL,
     LLMServiceError,
     generate_json,
     generate_text,
     get_last_llm_meta,
+    select_gemini_model,
     stream_text,
 )
 from services.resume_schema import (
@@ -49,6 +50,7 @@ VALID_ACTIONS: tuple[CoraAction, ...] = (
     "edit_resume",
     "job_researcher",
     "change_template",
+    "career_roadmap",
 )
 VALID_TEMPLATES: tuple[ResumeTemplate, ...] = (
     "classic",
@@ -63,6 +65,82 @@ VALID_SECTIONS: tuple[ResumeSection, ...] = (
     "projects",
     "education",
 )
+VALID_TOOLKIT_TOOLS: tuple[ToolkitTool, ...] = (
+    "cover_letter",
+    "linkedin_optimizer",
+    "career_roadmap",
+)
+
+
+def normalize_active_tool(raw: Any) -> ToolkitTool | None:
+    """Normalize an optional Toolkit mode identifier; return None if absent or unsupported."""
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lower()
+    if cleaned in VALID_TOOLKIT_TOOLS:
+        return cleaned  # type: ignore[return-value]
+    logger.warning("Ignoring unsupported active_tool value", active_tool=cleaned)
+    return None
+
+
+TOOLKIT_SYSTEM_PROMPTS: dict[ToolkitTool, str] = {
+    "cover_letter": """You are CORA writing a sharp, recruiter-ready cover letter for the user.
+CRITICAL ZERO-HALLUCINATION RULE:
+- Ground every skill, project, internship, achievement, and metric strictly in the user's current resume snapshot, verified_facts, and what they wrote in chat.
+- NEVER invent metrics, percentages, user counts, companies, degrees, years of experience, or tools the user has not explicitly stated.
+- If a detail needed for a clean letter (such as [Company Name], [Role Title], [Hiring Manager], or contact details) is missing, insert a crisp [bracketed placeholder] instead of making it up.
+
+Output instructions:
+- Produce a clean, ready-to-copy / ready-to-export cover letter tailored directly to the pasted job description or role/company details.
+- Write the letter itself in confident first person addressed directly to the hiring team, with clear paragraph breaks:
+  1. Optional compact header line (name/contact only if present in resume).
+  2. Greeting ("Dear Hiring Team," or specific hiring manager if provided).
+  3. Opening hook naming the role and the user's strongest real fit.
+  4. 1–2 concise body paragraphs or 2–3 sharp evidence bullets connecting the user's actual projects, internships, and skills to the role's requirements.
+  5. Brief, confident closing and sign-off (using the user's name if known, or [Your Name]).
+- Keep the prose direct, mature, and free of clichés (avoid "I am thrilled to apply", "passionate self-starter", or robotic filler).
+- After the letter, optionally add at most one short line flagging any missing details (e.g., JD, company name, or email) they can share to tighten it further.""",
+    "linkedin_optimizer": """You are CORA, a warm, sharp career mentor optimizing the user's LinkedIn profile. Speak directly to the user in second person ("you", "your") outside copy-ready blocks; write the **About Section** in warm, confident first person ready to paste straight into LinkedIn.
+
+CRITICAL ZERO-HALLUCINATION RULE:
+- Ground every claim, skill, project, internship, school, date, and metric STRICTLY in what is provided across the user's resume snapshot, verified_facts, chat message, and (if attached) LinkedIn screenshot.
+- NEVER invent metrics, percentages, user counts, employers, degrees, certifications, years of experience, or tools the user has not explicitly stated or shown.
+- If the user has NO resume and NO screenshot (role & details only), build a crisp, ready-to-paste LinkedIn starter profile from their stated target role, skills, college/education, and goals—avoid `[Insert ...]` bracket clutter in **Headline** and **About Section** by using clean, natural phrasing and omitting unstated details instead of inserting placeholders.
+
+Combine sources smartly:
+- Active resume only → optimize directly from the resume snapshot and any user notes.
+- LinkedIn screenshot (with or without resume) → inspect what is visible in the screenshot (headline, About, banner/photo framing, experience/project bullets, missing sections), cross-reference against the active resume if present to spot strong details missing on LinkedIn, highlight what needs fixing, and output upgraded ready-to-paste copy.
+- Role & details only → build a clean starter profile aligned to their target role and goals.
+
+Output structure (use exact `###` Markdown headings so paste-ready sections get a one-click Copy button):
+### Headline
+- Provide 2–3 recruiter-searchable headline options (each <= 220 characters, crisp and free of buzzword fluff). Keep them clean and immediately usable without `[Insert ...]` bracket placeholders.
+
+### About Section
+- Write a warm, human, ready-to-copy first-person summary (2 short paragraphs or 1 tight narrative + compact core-stack line). Even when the resume is empty, write clean natural prose built strictly from the user's stated target role, skills, and college/background without `[Insert ...]` bracket placeholders.
+
+### Experience / Project Highlights
+- Provide impact-driven, scannable bullet points grounded in verified details and stated metrics. Only if the user has NOT provided any experience or projects yet, keep this section concise and clearly label it as a short template (e.g., `"Template — swap in your own project details:"`) rather than inventing completed work.
+
+### Top Keywords
+- List high-signal skills and role terms to add to LinkedIn's Skills section for recruiter search visibility (clearly label any optional gap term as `(consider learning)`).""",
+    "career_roadmap": """You are CORA building a practical, grounded career roadmap from the user's current resume to their target role and timeline.
+CRITICAL ZERO-HALLUCINATION RULE:
+- Treat only skills, projects, and education present in the user's resume snapshot, verified_facts, or chat messages as already completed.
+- Clearly frame recommended skills and portfolio projects as future steps to learn/build—NEVER as things the user already did.
+
+Output structure (use crisp Markdown headings `###` and concise bullets/numbered lists):
+### Current Snapshot & Skill Gaps
+- Briefly summarize what verified strengths the user already brings, then list the key missing skills or fundamentals expected for the target role.
+
+### Step-by-Step Learning Path
+- Lay out a phased, sequential plan aligned to the user's stated timeline (if no timeline was given, propose a practical 12–16 week structure). State the concrete goal and milestone for each phase.
+
+### Recommended Portfolio Projects (2–3 Projects to Build)
+- Recommend 2–3 focused, resume-worthy projects that directly close the identified skill gaps. For each project include: title, recommended stack, core features to implement, and the specific signal it proves to recruiters.
+
+Close with one short line offering to tailor the plan to a specific company, hours per week, or current coursework.""",
+}
 
 ROUTER_SYSTEM_PROMPT = """You are CORA's intent router for a resume builder and career co-pilot.
 Use the full recent conversation history, current resume summary, `current_template`, and `pending_action` to classify the user's latest message.
@@ -891,6 +969,24 @@ async def router_node(state: CoraState) -> dict[str, Any]:
     existing_location = state.get("target_location")
     existing_role = state.get("target_role")
     current_template = _normalize_template(state.get("template"))
+    active_tool = normalize_active_tool(state.get("active_tool"))
+
+    if active_tool is not None:
+        routed_action: CoraAction = (
+            "career_roadmap" if active_tool == "career_roadmap" else "chat"
+        )
+        logger.info(
+            f"[TIMING] router: toolkit fast-path ({int((time.perf_counter() - node_start) * 1000)}ms) -> {routed_action} ({active_tool})"
+        )
+        return {
+            "next_action": routed_action,
+            "should_chain_jobs": False,
+            "target_location": existing_location,
+            "target_role": existing_role,
+            "pending_action": None,
+            "template": current_template,
+            "template_changed": False,
+        }
 
     fast_decision = _fast_path_route(
         latest_text,
@@ -916,11 +1012,14 @@ async def router_node(state: CoraState) -> dict[str, Any]:
         f"Current template: {json.dumps(current_template)}"
     )
 
+    router_model = select_gemini_model(None)
+    logger.info(f"Using model: {router_model} for tool: {state.get('requested_tool') or active_tool}")
+
     try:
         result = await generate_json(
             system_prompt=router_prompt,
             messages=recent,
-            model=ROUTER_CHAT_MODEL,
+            model=router_model,
             temperature=0.0,
         )
         provider, _ = get_last_llm_meta()
@@ -1075,13 +1174,47 @@ def _compact_resume_context(raw_resume: dict[str, Any] | None) -> dict[str, Any]
     }
 
 
+LINKEDIN_SCREENSHOT_ADDENDUM = """An image/screenshot of the user's current LinkedIn profile IS attached to their latest message.
+You MUST include these two additional sections using exact `###` headings:
+- Place `### Quick Audit` FIRST (before `### Headline`): give 2–3 crisp, honest observations on what is weak, inconsistent with the resume (if available), or missing from the visible screenshot.
+- Place `### Visual Tip` LAST (after `### Top Keywords`): give a brief, practical note on the visible profile photo/banner clarity, lighting, framing, or visual alignment (or note honestly if the photo/banner is not visible in the crop).
+
+If the attached image is unreadable or does not appear to be a LinkedIn profile/photo, say so honestly in `### Quick Audit` instead of guessing its contents."""
+
+
 def build_chat_system_prompt(
     raw_resume: dict[str, Any] | None,
     verified_facts: list[str] | None = None,
+    active_tool: str | None = None,
+    *,
+    has_image: bool = False,
 ) -> str:
-    """Build compact second-person mentor system prompt with only populated context."""
+    """Build compact second-person mentor system prompt or focused Toolkit instruction."""
+    normalized_tool = normalize_active_tool(active_tool)
     resume_context = _compact_resume_context(raw_resume)
-    parts: list[str] = [CHAT_SYSTEM_PROMPT]
+    if normalized_tool is not None:
+        parts: list[str] = [TOOLKIT_SYSTEM_PROMPTS[normalized_tool]]
+        if normalized_tool == "linkedin_optimizer" and has_image:
+            parts.append(LINKEDIN_SCREENSHOT_ADDENDUM)
+        elif normalized_tool == "linkedin_optimizer":
+            parts.append(
+                "No LinkedIn screenshot is attached. Do NOT include `### Quick Audit` or `### Visual Tip` headings."
+            )
+        if resume_context:
+            parts.append(f"User's current resume snapshot: {json.dumps(resume_context)}")
+        elif normalized_tool == "linkedin_optimizer":
+            parts.append(
+                "User's current resume snapshot: (empty — rely only on facts provided in the conversation/screenshot; keep Headline and About Section clean and natural with NO [Insert ...] bracket clutter, and only label Experience / Project Highlights concisely as a template if no projects or experience were provided)"
+            )
+        else:
+            parts.append(
+                "User's current resume snapshot: (empty — rely only on facts provided in the conversation/screenshot and use clear [bracketed] placeholders where needed)"
+            )
+        if verified_facts:
+            parts.append(f"Verified facts: {json.dumps(verified_facts[-12:])}")
+        return "\n\n".join(parts)
+
+    parts = [CHAT_SYSTEM_PROMPT]
     if resume_context:
         parts.append(f"Your current resume snapshot: {json.dumps(resume_context)}")
     if verified_facts:
@@ -1094,33 +1227,60 @@ async def stream_chat_reply(
     messages: list[dict[str, str]],
     resume_json: dict[str, Any] | None,
     verified_facts: list[str] | None = None,
+    active_tool: str | None = None,
+    requested_tool: str | None = None,
+    image_attachment: tuple[bytes, str] | None = None,
 ):
-    """Stream concise mentor chat reply tokens directly from Gemini/Groq."""
-    system_prompt = build_chat_system_prompt(resume_json, verified_facts)
+    """Stream concise mentor chat reply (or focused Toolkit output) tokens from Gemini/Groq."""
+    effective_tool = requested_tool if requested_tool is not None else active_tool
+    model_name = select_gemini_model(
+        effective_tool,
+        has_image=image_attachment is not None,
+    )
+    logger.info(f"Using model: {model_name} for tool: {effective_tool}")
+    system_prompt = build_chat_system_prompt(
+        resume_json,
+        verified_facts,
+        active_tool=active_tool,
+        has_image=image_attachment is not None,
+    )
     async for delta in stream_text(
         system_prompt=system_prompt,
         messages=messages,
-        model=ROUTER_CHAT_MODEL,
+        model=model_name,
         temperature=0.4,
+        image_attachment=image_attachment,
     ):
         yield delta
 
 
 async def chat_node(state: CoraState) -> dict[str, Any]:
-    """Respond conversationally without modifying resume_json."""
+    """Respond conversationally (or via an active Toolkit mode) without modifying resume_json."""
     node_start = time.perf_counter()
     recent = trim_messages(state.get("messages", []), limit=10)
+    active_tool = normalize_active_tool(state.get("active_tool"))
+    requested_tool = state.get("requested_tool")
+    effective_tool = requested_tool if requested_tool is not None else active_tool
+    image_attachment = state.get("image_attachment")
+    model_name = select_gemini_model(
+        effective_tool,
+        has_image=image_attachment is not None,
+    )
+    logger.info(f"Using model: {model_name} for tool: {effective_tool}")
     system_prompt = build_chat_system_prompt(
         state.get("resume_json"),
         state.get("verified_facts", []),
+        active_tool=active_tool,
+        has_image=image_attachment is not None,
     )
 
     try:
         reply = await generate_text(
             system_prompt=system_prompt,
             messages=recent,
-            model=ROUTER_CHAT_MODEL,
+            model=model_name,
             temperature=0.4,
+            image_attachment=image_attachment,
         )
         provider, _ = get_last_llm_meta()
         logger.info(
@@ -1130,10 +1290,16 @@ async def chat_node(state: CoraState) -> dict[str, Any]:
         logger.info(
             f"[TIMING] chat: error ({int((time.perf_counter() - node_start) * 1000)}ms)"
         )
-        reply = (
-            "I'm ready when you are — share your **target role**, paste a project to sharpen, "
-            "or open **Jobs** to explore matching roles."
-        )
+        if image_attachment is not None:
+            reply = (
+                "I couldn't inspect your screenshot right now because the vision model is temporarily unavailable. "
+                "Please try again in a moment, or paste your current LinkedIn headline/About text so I can optimize it right away."
+            )
+        else:
+            reply = (
+                "I'm ready when you are — share your **target role**, paste a project to sharpen, "
+                "or open **Jobs** to explore matching roles."
+            )
 
     return {
         "reply": reply,
@@ -1156,11 +1322,14 @@ async def synthesize_node(state: CoraState) -> dict[str, Any]:
         f"Current resume_json: {json.dumps(current_resume)}"
     )
 
+    synth_model = select_gemini_model(None)
+    logger.info(f"Using model: {synth_model} for tool: {state.get('requested_tool') or state.get('active_tool')}")
+
     try:
         result = await generate_json(
             system_prompt=synthesis_prompt,
             messages=recent,
-            model=SYNTHESIS_MODEL,
+            model=synth_model,
             temperature=0.1,
         )
         provider, _ = get_last_llm_meta()
@@ -1393,6 +1562,48 @@ async def template_node(state: CoraState) -> dict[str, Any]:
     }
 
 
+async def career_roadmap_node(state: CoraState) -> dict[str, Any]:
+    """Generate a schema-validated structured Career Roadmap without modifying resume_json."""
+    node_start = time.perf_counter()
+    recent = trim_messages(state.get("messages", []), limit=10)
+
+    try:
+        roadmap = await generate_career_roadmap(
+            messages=recent,
+            resume_json=state.get("resume_json"),
+            verified_facts=state.get("verified_facts", []),
+        )
+        provider, _ = get_last_llm_meta()
+        logger.info(
+            f"[TIMING] career_roadmap: {provider} ({int((time.perf_counter() - node_start) * 1000)}ms)"
+        )
+        return {
+            "reply": roadmap.summary,
+            "roadmap_data": roadmap.model_dump(),
+            "updated_section": None,
+            "pending_action": None,
+            "should_chain_jobs": False,
+        }
+    except Exception as exc:
+        logger.warning(
+            "Career roadmap generation failed",
+            error_type=type(exc).__name__,
+        )
+        logger.info(
+            f"[TIMING] career_roadmap: error ({int((time.perf_counter() - node_start) * 1000)}ms)"
+        )
+        return {
+            "reply": (
+                "I couldn't generate your structured roadmap right now. "
+                "Please try again in a moment with your target role and timeline."
+            ),
+            "roadmap_data": None,
+            "updated_section": None,
+            "pending_action": None,
+            "should_chain_jobs": False,
+        }
+
+
 def _route_after_classifier(state: CoraState) -> str:
     action = state.get("next_action", "chat")
     if action in ("lock_fact", "edit_resume"):
@@ -1401,6 +1612,8 @@ def _route_after_classifier(state: CoraState) -> str:
         return "job_researcher_node"
     if action == "change_template":
         return "template_node"
+    if action == "career_roadmap":
+        return "career_roadmap_node"
     return "chat_node"
 
 
@@ -1418,6 +1631,7 @@ def build_cora_graph():
     graph.add_node("synthesize_node", synthesize_node)
     graph.add_node("job_researcher_node", job_researcher_node)
     graph.add_node("template_node", template_node)
+    graph.add_node("career_roadmap_node", career_roadmap_node)
 
     graph.add_edge(START, "router")
     graph.add_conditional_edges(
@@ -1428,10 +1642,12 @@ def build_cora_graph():
             "synthesize_node": "synthesize_node",
             "job_researcher_node": "job_researcher_node",
             "template_node": "template_node",
+            "career_roadmap_node": "career_roadmap_node",
         },
     )
     graph.add_edge("chat_node", END)
     graph.add_edge("template_node", END)
+    graph.add_edge("career_roadmap_node", END)
     graph.add_conditional_edges(
         "synthesize_node",
         _route_after_synthesize,

@@ -329,20 +329,24 @@ def _finalize_parsed_resume(
     }
 
 
-def validate_resume_image(
+def validate_image_upload(
     file_bytes: bytes,
     filename: str,
     content_type: str | None = None,
+    *,
+    subject: str = "resume",
 ) -> str:
-    """Validate an uploaded resume image and return its canonical MIME type."""
+    """Validate an uploaded PNG/JPG/JPEG/WebP image and return its canonical MIME type."""
     clean_name = (filename or "").strip().lower()
     ext_ok = clean_name.endswith(ALLOWED_IMAGE_EXTENSIONS)
     normalized_type = (content_type or "").split(";")[0].strip().lower()
-    mime_ok = normalized_type in ALLOWED_IMAGE_MIME_TYPES
+    mime_ok = normalized_type in ALLOWED_IMAGE_MIME_TYPES or normalized_type == "image/jpg"
 
     if not ext_ok and not mime_ok:
         raise PDFParseError(
-            "Unsupported file type. Please upload a PDF, PNG, JPG, JPEG, or WebP file.",
+            "Unsupported file type. Please upload a PNG, JPG, JPEG, or WebP image."
+            if subject != "resume"
+            else "Unsupported file type. Please upload a PDF, PNG, JPG, JPEG, or WebP file.",
             status_code=400,
         )
 
@@ -383,11 +387,25 @@ def validate_resume_image(
 
     if width < MIN_IMAGE_DIMENSION or height < MIN_IMAGE_DIMENSION:
         raise PDFParseError(
-            "This image is too small to read as a resume. Please upload a clearer image or PDF.",
+            f"This image is too small to read as a {subject}. Please upload a clearer image.",
             status_code=400,
         )
 
     return canonical_mime
+
+
+def validate_resume_image(
+    file_bytes: bytes,
+    filename: str,
+    content_type: str | None = None,
+) -> str:
+    """Validate an uploaded resume image and return its canonical MIME type."""
+    return validate_image_upload(
+        file_bytes,
+        filename,
+        content_type,
+        subject="resume",
+    )
 
 
 async def parse_resume_pdf(

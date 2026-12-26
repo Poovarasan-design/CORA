@@ -2,29 +2,109 @@ import {
   type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
   useEffect,
   useRef,
   useState,
 } from 'react'
 import {
+  ArrowLeft,
   ArrowUp,
   Check,
   ClipboardPaste,
+  Compass,
   Copy,
   FileText,
   FileUp,
   Image,
+  Kanban,
   Layers,
   Menu,
   Pencil,
   Plus,
+  UserCheck,
+  Wrench,
   X,
 } from 'lucide-react'
-import type { ChatMessage } from '../types/cora'
+import type {
+  CareerRoadmapData,
+  ChatMessage,
+  ToolkitToolId,
+} from '../types/cora'
+import {
+  CareerRoadmapCard,
+  serializeRoadmapPlainText,
+} from './CareerRoadmapCard'
 import { CoraLogo } from './CoraLogo'
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+interface ToolkitItemConfig {
+  id: ToolkitToolId | 'job_tracker'
+  label: string
+  description: string
+  icon: typeof FileText
+  active: boolean
+  placeholder?: string
+}
+
+const TOOLKIT_ITEMS: readonly ToolkitItemConfig[] = [
+  {
+    id: 'cover_letter',
+    label: 'Cover Letter',
+    description: 'Tailored letter from your resume & JD',
+    icon: FileText,
+    active: true,
+    placeholder: 'Paste the job description or role/company details...',
+  },
+  {
+    id: 'linkedin_optimizer',
+    label: 'LinkedIn Optimizer',
+    description: 'Headline, About & keywords',
+    icon: UserCheck,
+    active: true,
+    placeholder:
+      'Optimize from your resume, attach a LinkedIn screenshot (+), or type your target role & skills...',
+  },
+  {
+    id: 'career_roadmap',
+    label: 'Career Roadmap',
+    description: 'Skill gaps, learning path & projects',
+    icon: Compass,
+    active: true,
+    placeholder: 'Tell me your target role and timeline (e.g., 2027 SDE fresher)...',
+  },
+  {
+    id: 'job_tracker',
+    label: 'Job Tracker',
+    description: 'Track applications, stages & follow-ups',
+    icon: Kanban,
+    active: false,
+  },
+]
+
+const TOOLKIT_ACTIVE_META: Record<
+  ToolkitToolId,
+  { label: string; icon: typeof FileText; placeholder: string }
+> = {
+  cover_letter: {
+    label: 'Cover Letter',
+    icon: FileText,
+    placeholder: 'Paste the job description or role/company details...',
+  },
+  linkedin_optimizer: {
+    label: 'LinkedIn Optimizer',
+    icon: UserCheck,
+    placeholder:
+      'Optimize from your resume, attach a LinkedIn screenshot (+), or type your target role & skills...',
+  },
+  career_roadmap: {
+    label: 'Career Roadmap',
+    icon: Compass,
+    placeholder: 'Tell me your target role and timeline (e.g., 2027 SDE fresher)...',
+  },
+}
 
 type DraftingMode = 'upload' | 'jobs' | 'chat'
 
@@ -85,13 +165,134 @@ function renderInlineMarkdown(text: string, keyPrefix: string) {
   })
 }
 
-function AssistantMarkdown({ content }: { content: string }) {
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .trim()
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+type MarkdownBlock = {
+  kind: 'p' | 'ul' | 'ol' | 'h'
+  level?: number
+  items: string[]
+}
+
+function serializeBlocksPlainText(blocks: MarkdownBlock[]): string {
+  const parts: string[] = []
+  for (const block of blocks) {
+    if (block.kind === 'ul') {
+      parts.push(block.items.map((item) => `- ${stripInlineMarkdown(item)}`).join('\n'))
+    } else if (block.kind === 'ol') {
+      parts.push(
+        block.items
+          .map((item, idx) => `${idx + 1}. ${stripInlineMarkdown(item)}`)
+          .join('\n'),
+      )
+    } else {
+      parts.push(block.items.map((line) => stripInlineMarkdown(line)).join('\n'))
+    }
+  }
+  return parts.join('\n\n').trim()
+}
+
+const FEEDBACK_ONLY_HEADINGS = new Set(['quick audit', 'visual tip'])
+const PASTE_READY_LINKEDIN_HEADINGS = [
+  'headline',
+  'about section',
+  'about',
+  'experience / project highlights',
+  'experience & project highlights',
+  'top keywords',
+  'searchable keywords',
+]
+
+function normalizeSectionHeading(heading: string): string {
+  return stripInlineMarkdown(heading)
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function shouldShowSectionCopyButton(
+  heading: string,
+  isLinkedInResponse: boolean,
+): boolean {
+  const normalized = normalizeSectionHeading(heading)
+  if (
+    FEEDBACK_ONLY_HEADINGS.has(normalized) ||
+    normalized.startsWith('quick audit') ||
+    normalized.startsWith('visual tip')
+  ) {
+    return false
+  }
+  if (!isLinkedInResponse) return true
+  return PASTE_READY_LINKEDIN_HEADINGS.some(
+    (allowed) => normalized === allowed || normalized.startsWith(allowed),
+  )
+}
+
+function AssistantMarkdown({
+  content,
+  enableSectionCopy = false,
+  isLinkedInResponse = false,
+}: {
+  content: string
+  enableSectionCopy?: boolean
+  isLinkedInResponse?: boolean
+}) {
+  const [copiedSectionIdx, setCopiedSectionIdx] = useState<number | null>(null)
+  const sectionCopyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (sectionCopyTimerRef.current !== null) {
+        window.clearTimeout(sectionCopyTimerRef.current)
+      }
+    }
+  }, [])
+
+  async function handleCopySection(sectionIdx: number, text: string) {
+    if (!text) return
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        return
+      }
+      await navigator.clipboard.writeText(text)
+      setCopiedSectionIdx(sectionIdx)
+      if (sectionCopyTimerRef.current !== null) {
+        window.clearTimeout(sectionCopyTimerRef.current)
+      }
+      sectionCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedSectionIdx((prev) => (prev === sectionIdx ? null : prev))
+        sectionCopyTimerRef.current = null
+      }, 1500)
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
+
   const lines = content.replace(/\r\n/g, '\n').split('\n')
-  const blocks: { kind: 'p' | 'ul'; items: string[] }[] = []
+  const blocks: MarkdownBlock[] = []
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
     if (!trimmed) continue
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/)
+    if (headingMatch) {
+      blocks.push({
+        kind: 'h',
+        level: headingMatch[1].length,
+        items: [headingMatch[2]],
+      })
+      continue
+    }
     const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/)
     if (bulletMatch) {
       const last = blocks[blocks.length - 1]
@@ -100,38 +301,161 @@ function AssistantMarkdown({ content }: { content: string }) {
       } else {
         blocks.push({ kind: 'ul', items: [bulletMatch[1]] })
       }
-    } else {
+      continue
+    }
+    const orderedMatch = trimmed.match(/^\d+\.\s+(.+)$/)
+    if (orderedMatch) {
       const last = blocks[blocks.length - 1]
-      if (last && last.kind === 'p') {
-        last.items.push(trimmed)
+      if (last && last.kind === 'ol') {
+        last.items.push(orderedMatch[1])
       } else {
-        blocks.push({ kind: 'p', items: [trimmed] })
+        blocks.push({ kind: 'ol', items: [orderedMatch[1]] })
       }
+      continue
+    }
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      continue
+    }
+    const last = blocks[blocks.length - 1]
+    if (last && last.kind === 'p') {
+      last.items.push(trimmed)
+    } else {
+      blocks.push({ kind: 'p', items: [trimmed] })
     }
   }
 
+  const sections: {
+    heading: string | null
+    headingLevel: number
+    blocks: MarkdownBlock[]
+  }[] = []
+
+  for (const block of blocks) {
+    if (block.kind === 'h') {
+      sections.push({
+        heading: block.items[0],
+        headingLevel: block.level ?? 3,
+        blocks: [],
+      })
+    } else if (sections.length > 0) {
+      sections[sections.length - 1].blocks.push(block)
+    } else {
+      sections.push({ heading: null, headingLevel: 3, blocks: [block] })
+    }
+  }
+
+  function renderBlock(block: MarkdownBlock, keyPrefix: string) {
+    if (block.kind === 'ul') {
+      return (
+        <ul key={`${keyPrefix}-ul`} className="list-disc space-y-1 pl-4">
+          {block.items.map((item, iIdx) => (
+            <li key={`${keyPrefix}-li-${iIdx}`}>
+              {renderInlineMarkdown(item, `${keyPrefix}-${iIdx}`)}
+            </li>
+          ))}
+        </ul>
+      )
+    }
+    if (block.kind === 'ol') {
+      return (
+        <ol key={`${keyPrefix}-ol`} className="list-decimal space-y-1 pl-4">
+          {block.items.map((item, iIdx) => (
+            <li key={`${keyPrefix}-oli-${iIdx}`}>
+              {renderInlineMarkdown(item, `${keyPrefix}-o-${iIdx}`)}
+            </li>
+          ))}
+        </ol>
+      )
+    }
+    return (
+      <p key={`${keyPrefix}-p`} className="whitespace-pre-line">
+        {block.items.map((line, lIdx) => (
+          <span key={`${keyPrefix}-l-${lIdx}`}>
+            {lIdx > 0 ? '\n' : null}
+            {renderInlineMarkdown(line, `${keyPrefix}-${lIdx}`)}
+          </span>
+        ))}
+      </p>
+    )
+  }
+
   return (
-    <div className="space-y-1.5 text-sm leading-relaxed text-slate-800">
-      {blocks.map((block, bIdx) =>
-        block.kind === 'ul' ? (
-          <ul key={`ul-${bIdx}`} className="list-disc space-y-1 pl-4">
-            {block.items.map((item, iIdx) => (
-              <li key={`li-${bIdx}-${iIdx}`}>
-                {renderInlineMarkdown(item, `${bIdx}-${iIdx}`)}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p key={`p-${bIdx}`} className="whitespace-pre-line">
-            {block.items.map((line, lIdx) => (
-              <span key={`l-${bIdx}-${lIdx}`}>
-                {lIdx > 0 ? '\n' : null}
-                {renderInlineMarkdown(line, `${bIdx}-${lIdx}`)}
-              </span>
-            ))}
-          </p>
-        ),
-      )}
+    <div className="space-y-2 text-sm leading-relaxed text-slate-800">
+      {sections.map((section, sIdx) => {
+        const canCopySection =
+          Boolean(section.heading) &&
+          enableSectionCopy &&
+          shouldShowSectionCopyButton(section.heading!, isLinkedInResponse)
+        const plainSectionBody = canCopySection
+          ? serializeBlocksPlainText(section.blocks)
+          : ''
+        const isSectionCopied = copiedSectionIdx === sIdx
+
+        if (!section.heading) {
+          return (
+            <div key={`sec-${sIdx}`} className="space-y-1.5">
+              {section.blocks.map((block, bIdx) =>
+                renderBlock(block, `${sIdx}-${bIdx}`),
+              )}
+            </div>
+          )
+        }
+
+        return (
+          <div
+            key={`sec-${sIdx}`}
+            className={
+              enableSectionCopy
+                ? 'space-y-1.5 rounded-lg border border-slate-200/80 bg-slate-50/45 p-2.5'
+                : 'space-y-1.5 pt-1'
+            }
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                className={
+                  section.headingLevel === 1
+                    ? 'text-sm font-semibold text-slate-900'
+                    : 'text-[13px] font-semibold tracking-tight text-slate-900'
+                }
+              >
+                {renderInlineMarkdown(section.heading, `h-${sIdx}`)}
+              </h3>
+
+              {canCopySection && plainSectionBody && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopySection(sIdx, plainSectionBody)}
+                  aria-label={
+                    isSectionCopied
+                      ? `Copied ${stripInlineMarkdown(section.heading)}`
+                      : `Copy ${stripInlineMarkdown(section.heading)}`
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors duration-150 hover:border-slate-300 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                >
+                  {isSectionCopied ? (
+                    <>
+                      <Check
+                        className="size-3 text-[#10B981]"
+                        aria-hidden="true"
+                      />
+                      <span className="text-emerald-700">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="size-3 text-slate-400" aria-hidden="true" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {section.blocks.map((block, bIdx) =>
+              renderBlock(block, `${sIdx}-${bIdx}`),
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -185,7 +509,7 @@ function isAllowedResumeFile(file: File): boolean {
   const isPdf = lowerName.endsWith('.pdf') || file.type === 'application/pdf'
   const isImage =
     /\.(png|jpe?g|webp)$/i.test(lowerName) ||
-    ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+    ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)
   return isPdf || isImage
 }
 
@@ -196,12 +520,17 @@ function isImageFile(file: File): boolean {
   )
 }
 
-function validatePendingFile(file: File): string | null {
+function validatePendingFile(
+  file: File,
+  activeTool: ToolkitToolId | null = null,
+): string | null {
   if (!isAllowedResumeFile(file)) {
-    return 'Unsupported file type. Please select a PDF, PNG, JPG, JPEG, or WebP resume.'
+    return activeTool === 'linkedin_optimizer'
+      ? 'Unsupported file type. Please select a PNG, JPG, JPEG, WebP screenshot, or PDF resume.'
+      : 'Unsupported file type. Please select a PDF, PNG, JPG, JPEG, or WebP resume.'
   }
   if (file.size === 0) {
-    return 'The selected file is empty. Please choose a valid resume file.'
+    return 'The selected file is empty. Please choose a valid file.'
   }
   if (file.size > MAX_UPLOAD_BYTES) {
     return 'That file exceeds the 5 MB upload limit. Please select a smaller PDF or image.'
@@ -213,6 +542,11 @@ interface CoPilotPaneProps {
   messages: ChatMessage[]
   draftInput: string
   attachedFileName: string | null
+  activeTool?: ToolkitToolId | null
+  completedTasksByRoadmap?: Record<string, string[]>
+  variant?: 'default' | 'portfolio'
+  onBackToResume?: () => void
+  portfolioOnboardingSlot?: ReactNode
   isMenuOpen: boolean
   isDrafting?: boolean
   draftingLabel?: string
@@ -220,9 +554,19 @@ interface CoPilotPaneProps {
   menuButtonRef?: RefObject<HTMLButtonElement | null>
   onOpenMenu: () => void
   onChangeDraft: (value: string) => void
+  onChangeActiveTool?: (tool: ToolkitToolId | null) => void
+  onToggleRoadmapTask?: (
+    roadmapId: string,
+    taskId: string,
+    roadmap: CareerRoadmapData,
+  ) => void
   onSendMessage: (overrideText?: string) => void
   onEditMessage?: (messageId: string, nextContent: string) => void
-  onAttachPdf: (file: File, userMessage?: string) => void
+  onAttachPdf: (
+    file: File,
+    userMessage?: string,
+    activeTool?: ToolkitToolId | null,
+  ) => void
   onRemovePdf: () => void
   onPasteResumeText: (rawText: string) => void
   onLoadSampleProfile: () => void
@@ -232,6 +576,11 @@ export function CoPilotPane({
   messages,
   draftInput,
   attachedFileName,
+  activeTool = null,
+  completedTasksByRoadmap = {},
+  variant = 'default',
+  onBackToResume,
+  portfolioOnboardingSlot,
   isMenuOpen,
   isDrafting = false,
   draftingLabel = 'Drafting',
@@ -239,6 +588,8 @@ export function CoPilotPane({
   menuButtonRef,
   onOpenMenu,
   onChangeDraft,
+  onChangeActiveTool,
+  onToggleRoadmapTask,
   onSendMessage,
   onEditMessage,
   onAttachPdf,
@@ -247,9 +598,11 @@ export function CoPilotPane({
   onLoadSampleProfile,
 }: CoPilotPaneProps) {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
+  const [toolkitMenuOpen, setToolkitMenuOpen] = useState(false)
   const [pasteModalOpen, setPasteModalOpen] = useState(false)
   const [pastedText, setPastedText] = useState('')
   const [pendingFile, setPendingFile] = useState<File | null>(null)
+  const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
@@ -260,7 +613,10 @@ export function CoPilotPane({
       : false,
   )
 
-  const plusContainerRef = useRef<HTMLDivElement>(null)
+  const plusButtonRef = useRef<HTMLButtonElement>(null)
+  const plusMenuRef = useRef<HTMLDivElement>(null)
+  const toolkitButtonRef = useRef<HTMLButtonElement>(null)
+  const toolkitMenuRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const editTextareaRef = useRef<HTMLTextAreaElement>(null)
@@ -334,20 +690,46 @@ export function CoPilotPane({
   }, [draftInput])
 
   useEffect(() => {
-    if (!plusMenuOpen) return
+    if (!pendingFile || !isImageFile(pendingFile)) {
+      setPendingPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(pendingFile)
+    setPendingPreviewUrl(url)
+    return () => {
+      URL.revokeObjectURL(url)
+    }
+  }, [pendingFile])
+
+  useEffect(() => {
+    if (!plusMenuOpen && !toolkitMenuOpen) return
 
     function handleClickOutside(event: MouseEvent) {
+      const target = event.target as Node
       if (
-        plusContainerRef.current &&
-        !plusContainerRef.current.contains(event.target as Node)
+        plusMenuOpen &&
+        !plusMenuRef.current?.contains(target) &&
+        !plusButtonRef.current?.contains(target)
       ) {
         setPlusMenuOpen(false)
+      }
+      if (
+        toolkitMenuOpen &&
+        !toolkitMenuRef.current?.contains(target) &&
+        !toolkitButtonRef.current?.contains(target)
+      ) {
+        setToolkitMenuOpen(false)
       }
     }
 
     function handleEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === 'Escape') {
+      if (event.key !== 'Escape') return
+      if (toolkitMenuOpen) {
+        setToolkitMenuOpen(false)
+        requestAnimationFrame(() => toolkitButtonRef.current?.focus())
+      } else if (plusMenuOpen) {
         setPlusMenuOpen(false)
+        requestAnimationFrame(() => plusButtonRef.current?.focus())
       }
     }
 
@@ -357,7 +739,7 @@ export function CoPilotPane({
       document.removeEventListener('mousedown', handleClickOutside)
       document.removeEventListener('keydown', handleEscape)
     }
-  }, [plusMenuOpen])
+  }, [plusMenuOpen, toolkitMenuOpen])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -454,7 +836,7 @@ export function CoPilotPane({
     event.target.value = ''
     if (!file) return
 
-    const validationError = validatePendingFile(file)
+    const validationError = validatePendingFile(file, activeTool)
     if (validationError) {
       setPendingFile(null)
       setFileError(validationError)
@@ -473,21 +855,36 @@ export function CoPilotPane({
     textareaRef.current?.focus()
   }
 
+  function handleSelectToolkitTool(toolId: ToolkitToolId) {
+    setToolkitMenuOpen(false)
+    setPlusMenuOpen(false)
+    onChangeActiveTool?.(toolId)
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }
+
+  function handleClearActiveTool() {
+    onChangeActiveTool?.(null)
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }
+
   function dispatchSubmit() {
     if (isDrafting) return
     const trimmed = draftInput.trim()
 
     if (pendingFile) {
       const fileToSend = pendingFile
+      const toolToSend = activeTool
       setPendingFile(null)
       setFileError(null)
+      setToolkitMenuOpen(false)
       onChangeDraft('')
-      onAttachPdf(fileToSend, trimmed)
+      onAttachPdf(fileToSend, trimmed, toolToSend)
       return
     }
 
     if (!trimmed && !attachedFileName) return
     setFileError(null)
+    setToolkitMenuOpen(false)
     onSendMessage()
   }
 
@@ -513,6 +910,17 @@ export function CoPilotPane({
     setPasteModalOpen(false)
   }
 
+  const isPortfolioMode = variant === 'portfolio'
+  const activeToolMeta = activeTool ? TOOLKIT_ACTIVE_META[activeTool] : null
+  const ActiveToolIcon = activeToolMeta?.icon ?? null
+  const composerPlaceholder = isPortfolioMode
+    ? 'Ask for style or content edits...'
+    : activeToolMeta
+      ? activeToolMeta.placeholder
+      : isCompactViewport
+        ? 'Ask CORA or upload resume...'
+        : 'Ask CORA or share project details...'
+
   const canSend = Boolean(
     (draftInput.trim().length > 0 || pendingFile !== null || attachedFileName) &&
       !isDrafting,
@@ -520,24 +928,44 @@ export function CoPilotPane({
 
   return (
     <section
-      aria-label="Session"
-      className="no-print flex h-full min-h-0 flex-1 flex-col overflow-clip rounded-xl border border-[#E5E7EB] bg-white shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
+      aria-label={isPortfolioMode ? 'Portfolio Assistant' : 'Session'}
+      className={`no-print flex h-full min-h-0 flex-1 flex-col overflow-clip bg-white ${
+        isPortfolioMode
+          ? 'border-r border-slate-200'
+          : 'rounded-xl border border-[#E5E7EB] shadow-[0_1px_3px_rgba(15,23,42,0.03)]'
+      }`}
     >
-      {/* Ultra-Minimal Header (48px, desktop only — mobile uses top navbar hamburger) */}
-      <div className="hidden h-12 shrink-0 items-center border-b border-slate-200 px-3.5 lg:flex">
-        <button
-          ref={menuButtonRef}
-          type="button"
-          onClick={onOpenMenu}
-          aria-label="Open menu"
-          aria-expanded={isMenuOpen}
-          aria-controls="cora-menu-drawer"
-          title="Open menu"
-          className="rounded-md p-1.5 text-slate-600 transition-[color,background-color,transform] duration-100 hover:bg-slate-100 hover:text-slate-900 active:scale-95 motion-reduce:transition-none"
-        >
-          <Menu className="size-4" aria-hidden="true" />
-        </button>
-      </div>
+      {/* Header: Back to Resume in Portfolio mode; minimal hamburger on desktop default */}
+      {isPortfolioMode ? (
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-[#FAF9F6] px-3">
+          <button
+            type="button"
+            onClick={onBackToResume}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+          >
+            <ArrowLeft className="size-3.5" aria-hidden="true" />
+            <span>Back to Resume</span>
+          </button>
+          <span className="truncate text-[11px] font-medium text-slate-400">
+            Portfolio Chat
+          </span>
+        </div>
+      ) : (
+        <div className="hidden h-12 shrink-0 items-center border-b border-slate-200 px-3.5 lg:flex">
+          <button
+            ref={menuButtonRef}
+            type="button"
+            onClick={onOpenMenu}
+            aria-label="Open menu"
+            aria-expanded={isMenuOpen}
+            aria-controls="cora-menu-drawer"
+            title="Open menu"
+            className="rounded-md p-1.5 text-slate-600 transition-[color,background-color,transform] duration-100 hover:bg-slate-100 hover:text-slate-900 active:scale-95 motion-reduce:transition-none"
+          >
+            <Menu className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* Scrollable Thread or Centered Grand Welcome */}
       <div
@@ -545,7 +973,24 @@ export function CoPilotPane({
         onScroll={handleThreadScroll}
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-5 sm:py-5"
       >
-        {showHeroWelcome ? (
+        {showHeroWelcome && isPortfolioMode ? (
+          portfolioOnboardingSlot ? (
+            <div className="min-h-full">{portfolioOnboardingSlot}</div>
+          ) : (
+            <div className="cora-fade-in flex min-h-full flex-col justify-center px-1 py-4">
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white">
+                <CoraLogo size={24} />
+              </div>
+              <h3 className="text-sm font-semibold tracking-tight text-slate-900">
+                Portfolio Copilot
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                Generate your site from your active resume, or ask for style and
+                content edits anytime.
+              </p>
+            </div>
+          )
+        ) : showHeroWelcome ? (
           <div className="cora-fade-in flex min-h-full flex-col items-center justify-center px-1 py-4 text-center sm:px-3 sm:py-8">
             <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)] sm:mb-5">
               <CoraLogo size={44} />
@@ -603,6 +1048,25 @@ export function CoPilotPane({
                   msg.followUps &&
                   msg.followUps.length > 0
                 const isCopied = copiedMessageId === msg.id
+                const roadmapData = msg.roadmapData
+                const roadmapKey = msg.roadmapId ?? msg.id
+                const roadmapCompletedIds = roadmapData
+                  ? (completedTasksByRoadmap[roadmapKey] ?? [])
+                  : []
+                const hasMarkdownHeadings =
+                  !roadmapData && /^#{1,3}\s+/m.test(msg.content)
+                const isLinkedInResponse =
+                  hasMarkdownHeadings &&
+                  (visibleMessages[index - 1]?.activeTool ===
+                    'linkedin_optimizer' ||
+                    /^#{1,3}\s+(Quick Audit|Headline|About Section|Visual Tip)\b/im.test(
+                      msg.content,
+                    ))
+                const copyPayload = roadmapData
+                  ? serializeRoadmapPlainText(roadmapData, roadmapCompletedIds)
+                  : msg.content
+                const showVisibleCopyButton =
+                  hasMarkdownHeadings || Boolean(roadmapData)
 
                 return (
                   <div key={msg.id} className="cora-msg-in group space-y-2.5">
@@ -611,7 +1075,20 @@ export function CoPilotPane({
                         <CoraLogo size={22} />
                       </div>
                       <div className="min-w-0 flex-1 space-y-1.5">
-                        <AssistantMarkdown content={msg.content} />
+                        {roadmapData ? (
+                          <CareerRoadmapCard
+                            roadmapId={roadmapKey}
+                            roadmap={roadmapData}
+                            completedTaskIds={roadmapCompletedIds}
+                            onToggleTask={onToggleRoadmapTask}
+                          />
+                        ) : (
+                          <AssistantMarkdown
+                            content={msg.content}
+                            enableSectionCopy={hasMarkdownHeadings}
+                            isLinkedInResponse={isLinkedInResponse}
+                          />
+                        )}
                         {msg.statusLabel && (
                           <p className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                             <Check
@@ -621,23 +1098,61 @@ export function CoPilotPane({
                             <span>{msg.statusLabel}</span>
                           </p>
                         )}
-                        <div className="flex items-center gap-1 pt-0.5 opacity-70 transition-opacity duration-150 focus-within:opacity-100 motion-reduce:transition-none lg:opacity-0 lg:group-hover:opacity-100">
+                        <div
+                          className={
+                            showVisibleCopyButton
+                              ? 'flex items-center gap-1 pt-1'
+                              : 'flex items-center gap-1 pt-0.5 opacity-70 transition-opacity duration-150 focus-within:opacity-100 motion-reduce:transition-none lg:opacity-0 lg:group-hover:opacity-100'
+                          }
+                        >
                           <button
                             type="button"
                             onClick={() =>
-                              void handleCopyMessage(msg.id, msg.content)
+                              void handleCopyMessage(msg.id, copyPayload)
                             }
-                            aria-label={isCopied ? 'Copied' : 'Copy message'}
-                            title={isCopied ? 'Copied' : 'Copy message'}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                            aria-label={
+                              isCopied
+                                ? 'Copied'
+                                : roadmapData
+                                  ? 'Copy roadmap'
+                                  : hasMarkdownHeadings
+                                    ? 'Copy full response'
+                                    : 'Copy message'
+                            }
+                            title={
+                              isCopied
+                                ? 'Copied'
+                                : roadmapData
+                                  ? 'Copy roadmap'
+                                  : hasMarkdownHeadings
+                                    ? 'Copy full response'
+                                    : 'Copy message'
+                            }
+                            className={
+                              showVisibleCopyButton
+                                ? 'inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none'
+                                : 'inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none'
+                            }
                           >
                             {isCopied ? (
-                              <Check
-                                className="size-3.5 text-[#10B981]"
-                                aria-hidden="true"
-                              />
+                              <>
+                                <Check
+                                  className="size-3.5 text-[#10B981]"
+                                  aria-hidden="true"
+                                />
+                                {showVisibleCopyButton && (
+                                  <span className="text-emerald-700">Copied</span>
+                                )}
+                              </>
                             ) : (
-                              <Copy className="size-3.5" aria-hidden="true" />
+                              <>
+                                <Copy className="size-3.5" aria-hidden="true" />
+                                {showVisibleCopyButton && (
+                                  <span>
+                                    {roadmapData ? 'Copy roadmap' : 'Copy response'}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </button>
                         </div>
@@ -670,21 +1185,53 @@ export function CoPilotPane({
                     msg.content.trim() === `Uploaded ${msg.attachedFileName}`),
               )
               const canEdit =
-                Boolean(onEditMessage) && !isDrafting && !isPureFileUpload
+                Boolean(onEditMessage) &&
+                !isDrafting &&
+                !isPureFileUpload &&
+                !msg.attachedImagePreviewUrl
+
+              const msgToolMeta = msg.activeTool
+                ? TOOLKIT_ACTIVE_META[msg.activeTool]
+                : null
+              const MsgToolIcon = msgToolMeta?.icon ?? null
 
               return (
                 <div
                   key={msg.id}
                   className="cora-msg-in group flex flex-col items-end gap-1.5"
                 >
-                  {msg.attachedFileName && (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600">
-                      <FileText
-                        className="size-3.5 text-slate-400"
-                        aria-hidden="true"
+                  {(msgToolMeta || msg.attachedFileName) && (
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                      {msgToolMeta && MsgToolIcon && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                          <MsgToolIcon
+                            className="size-3 shrink-0 text-indigo-600"
+                            aria-hidden="true"
+                          />
+                          <span>{msgToolMeta.label}</span>
+                        </span>
+                      )}
+
+                      {msg.attachedFileName && !msg.attachedImagePreviewUrl && (
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600">
+                          <FileText
+                            className="size-3.5 text-slate-400"
+                            aria-hidden="true"
+                          />
+                          <span>{msg.attachedFileName}</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {msg.attachedImagePreviewUrl && (
+                    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs">
+                      <img
+                        src={msg.attachedImagePreviewUrl}
+                        alt={msg.attachedFileName || 'Attached screenshot'}
+                        className="max-h-40 w-auto max-w-[240px] object-cover"
                       />
-                      <span>{msg.attachedFileName}</span>
-                    </span>
+                    </div>
                   )}
 
                   {isEditing ? (
@@ -788,15 +1335,219 @@ export function CoPilotPane({
         </label>
 
         <div className="relative rounded-2xl border border-slate-200/80 bg-white px-3 py-2.5 shadow-[0_2px_12px_rgba(15,23,42,0.04)] transition-[border-color,box-shadow] duration-150 focus-within:border-indigo-400/70 focus-within:ring-2 focus-within:ring-indigo-100 motion-reduce:transition-none">
+          {/* + Upload Popover (bottom-up above prompt box) */}
+          {plusMenuOpen && (
+            <div
+              ref={plusMenuRef}
+              role="menu"
+              aria-label="Resume input options"
+              className="cora-dropup-in origin-bottom-left absolute bottom-full left-0 z-30 mb-2 w-[min(15rem,calc(100vw-2.5rem))] rounded-lg border border-slate-200 bg-white py-1.5 shadow-md sm:w-56"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isDrafting}
+                onClick={() => {
+                  setPlusMenuOpen(false)
+                  fileInputRef.current?.click()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:pointer-events-none disabled:opacity-50"
+              >
+                <FileUp
+                  className="size-3.5 text-slate-500"
+                  aria-hidden="true"
+                />
+                <span>
+                  {activeTool === 'linkedin_optimizer'
+                    ? 'Upload LinkedIn screenshot or resume'
+                    : 'Upload resume (PDF or image)'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setPlusMenuOpen(false)
+                  setPasteModalOpen(true)
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
+              >
+                <ClipboardPaste
+                  className="size-3.5 text-slate-500"
+                  aria-hidden="true"
+                />
+                <span>Paste Resume Text</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setPlusMenuOpen(false)
+                  onLoadSampleProfile()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
+              >
+                <Layers
+                  className="size-3.5 text-slate-500"
+                  aria-hidden="true"
+                />
+                <span>Load Sample Draft</span>
+              </button>
+            </div>
+          )}
+
+          {/* Toolkit Bottom-Up Drop-Up Menu (above prompt box) */}
+          {toolkitMenuOpen && (
+            <div
+              ref={toolkitMenuRef}
+              id="cora-toolkit-menu"
+              role="menu"
+              aria-label="CORA Toolkit"
+              className="cora-dropup-in origin-bottom-left absolute bottom-full left-0 z-30 mb-2 max-h-[min(24rem,calc(100dvh-15rem))] w-[min(19.5rem,calc(100vw-2.5rem))] overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white p-1.5 shadow-md sm:w-80 lg:max-h-[min(24rem,calc(100dvh-11rem))]"
+            >
+              <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Toolkit
+              </div>
+              <div className="space-y-0.5">
+                {TOOLKIT_ITEMS.map((item) => {
+                  const ItemIcon = item.icon
+                  const isSelected = item.active && activeTool === item.id
+
+                  if (!item.active) {
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="menuitem"
+                        disabled
+                        aria-disabled="true"
+                        className="flex w-full cursor-not-allowed items-start gap-2.5 rounded-md border border-transparent px-2.5 py-2 text-left opacity-65"
+                      >
+                        <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-slate-50 text-slate-400">
+                          <ItemIcon className="size-3.5" aria-hidden="true" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-medium text-slate-600">
+                              {item.label}
+                            </span>
+                            <span className="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                              Coming soon
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block text-[11px] leading-snug text-slate-400">
+                            {item.description}
+                          </span>
+                        </span>
+                      </button>
+                    )
+                  }
+
+                  const toolId = item.id as ToolkitToolId
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSelectToolkitTool(toolId)}
+                      className={`flex w-full items-start gap-2.5 rounded-md border px-2.5 py-2 text-left transition-colors duration-150 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+                        isSelected
+                          ? 'border-indigo-200 bg-indigo-50/60'
+                          : 'border-transparent hover:border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
+                          isSelected
+                            ? 'border-indigo-200 bg-white text-indigo-600'
+                            : 'border-slate-200 bg-white text-slate-600'
+                        }`}
+                      >
+                        <ItemIcon className="size-3.5" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-semibold text-slate-900">
+                            {item.label}
+                          </span>
+                          {isSelected && (
+                            <Check
+                              className="size-3.5 shrink-0 text-indigo-600"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-slate-500">
+                          {item.description}
+                        </span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {fileError && (
             <p role="alert" className="mb-2 px-1 text-xs text-rose-600">
               {fileError}
             </p>
           )}
 
-          {(pendingFile || attachedFileName) && (
+          {(activeToolMeta || pendingFile || attachedFileName) && (
             <div className="mb-2 flex flex-wrap gap-1.5">
-              {pendingFile && (
+              {activeToolMeta && ActiveToolIcon && (
+                <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-xs font-medium text-indigo-700">
+                  <ActiveToolIcon
+                    className="size-3.5 shrink-0 text-indigo-600"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{activeToolMeta.label}</span>
+                  <button
+                    type="button"
+                    onClick={handleClearActiveTool}
+                    aria-label={`Remove ${activeToolMeta.label} tool`}
+                    title={`Remove ${activeToolMeta.label}`}
+                    className="shrink-0 rounded text-indigo-400 transition-colors hover:text-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                  >
+                    <X className="size-3" aria-hidden="true" />
+                  </button>
+                </span>
+              )}
+
+              {pendingFile && isImageFile(pendingFile) && pendingPreviewUrl ? (
+                <div className="inline-flex max-w-full items-center gap-2 rounded-md border border-slate-200 bg-slate-50 p-1 pr-2">
+                  <img
+                    src={pendingPreviewUrl}
+                    alt={pendingFile.name}
+                    className="h-10 w-10 shrink-0 rounded-[4px] border border-slate-200/80 bg-white object-cover"
+                  />
+                  <div className="min-w-0">
+                    <p
+                      className="max-w-[160px] truncate text-xs font-medium text-slate-700"
+                      title={pendingFile.name}
+                    >
+                      {pendingFile.name}
+                    </p>
+                    <p className="text-[10px] text-slate-400">
+                      {activeTool === 'linkedin_optimizer'
+                        ? `Screenshot · ${formatFileSize(pendingFile.size)}`
+                        : formatFileSize(pendingFile.size)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClearPendingFile}
+                    aria-label={`Remove ${pendingFile.name}`}
+                    title={`Remove ${pendingFile.name}`}
+                    className="ml-0.5 shrink-0 rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none"
+                  >
+                    <X className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : pendingFile ? (
                 <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
                   {isImageFile(pendingFile) ? (
                     <Image
@@ -824,7 +1575,7 @@ export function CoPilotPane({
                     <X className="size-3" aria-hidden="true" />
                   </button>
                 </span>
-              )}
+              ) : null}
 
               {attachedFileName && (
                 <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
@@ -851,100 +1602,69 @@ export function CoPilotPane({
             </div>
           )}
 
-          <div className="flex items-end gap-2">
-            <div ref={plusContainerRef} className="relative shrink-0">
+          <textarea
+            ref={textareaRef}
+            id="copilot-chat-input"
+            name="copilot_chat"
+            rows={1}
+            value={draftInput}
+            onChange={(e) => onChangeDraft(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={composerPlaceholder}
+            className="max-h-36 min-h-8 w-full resize-none bg-transparent px-0.5 py-1 text-sm leading-relaxed text-slate-900 placeholder:truncate placeholder:text-slate-400 focus:outline-none"
+          />
+
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
               <button
+                ref={plusButtonRef}
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={plusMenuOpen}
                 aria-label="Add resume context"
-                onClick={() => setPlusMenuOpen((prev) => !prev)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 transition-[color,background-color,transform] duration-100 hover:bg-slate-100 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                onClick={() => {
+                  setToolkitMenuOpen(false)
+                  setPlusMenuOpen((prev) => !prev)
+                }}
+                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+                  isPortfolioMode ? '' : 'active:scale-[0.98]'
+                }`}
               >
                 <Plus className="size-4" aria-hidden="true" />
               </button>
 
-              {plusMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Resume input options"
-                  className="cora-menu-in origin-bottom-left absolute bottom-full left-0 z-20 mb-2 w-56 rounded-lg border border-slate-200 bg-white py-1.5 shadow-md"
+              {!isPortfolioMode && (
+                <button
+                  ref={toolkitButtonRef}
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={toolkitMenuOpen}
+                  aria-controls="cora-toolkit-menu"
+                  onClick={() => {
+                    setPlusMenuOpen(false)
+                    setToolkitMenuOpen((prev) => !prev)
+                  }}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+                    toolkitMenuOpen || activeTool
+                      ? 'border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:border-indigo-300'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={isDrafting}
-                    onClick={() => {
-                      setPlusMenuOpen(false)
-                      fileInputRef.current?.click()
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:pointer-events-none disabled:opacity-50"
-                  >
-                    <FileUp
-                      className="size-3.5 text-slate-500"
-                      aria-hidden="true"
-                    />
-                    <span>Upload resume (PDF or image)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setPlusMenuOpen(false)
-                      setPasteModalOpen(true)
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
-                  >
-                    <ClipboardPaste
-                      className="size-3.5 text-slate-500"
-                      aria-hidden="true"
-                    />
-                    <span>Paste Resume Text</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setPlusMenuOpen(false)
-                      onLoadSampleProfile()
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
-                  >
-                    <Layers
-                      className="size-3.5 text-slate-500"
-                      aria-hidden="true"
-                    />
-                    <span>Load Sample Draft</span>
-                  </button>
-                </div>
+                  <Wrench className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Toolkit</span>
+                </button>
               )}
             </div>
-
-            <textarea
-              ref={textareaRef}
-              id="copilot-chat-input"
-              name="copilot_chat"
-              rows={1}
-              value={draftInput}
-              onChange={(e) => onChangeDraft(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={
-                isCompactViewport
-                  ? 'Ask CORA or upload resume...'
-                  : 'Ask CORA or share project details...'
-              }
-              className="max-h-36 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-slate-900 placeholder:truncate placeholder:text-slate-400 focus:outline-none"
-            />
 
             <button
               type="submit"
               disabled={!canSend}
               aria-label="Send message"
-              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-[color,background-color,transform] duration-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
                 canSend
-                  ? 'bg-slate-900 text-white shadow-xs hover:bg-slate-800 active:scale-[0.98]'
+                  ? `bg-slate-900 text-white shadow-xs hover:bg-slate-800 ${
+                      isPortfolioMode ? '' : 'active:scale-[0.98]'
+                    }`
                   : 'cursor-not-allowed bg-slate-100 text-slate-400'
               }`}
             >

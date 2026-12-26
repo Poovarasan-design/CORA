@@ -15,6 +15,7 @@ interface NavbarProps {
   userDisplayName?: string | null
   isMenuOpen?: boolean
   atsScore?: AtsScoreBreakdown
+  hideAtsScore?: boolean
   onOpenMenu?: () => void
   onSignOut: () => void
   onNewSession: () => void
@@ -26,6 +27,7 @@ export function Navbar({
   userDisplayName = null,
   isMenuOpen = false,
   atsScore,
+  hideAtsScore = false,
   onOpenMenu,
   onSignOut,
   onNewSession,
@@ -216,7 +218,7 @@ export function Navbar({
           </a>
 
           <div className="flex items-center gap-2.5">
-            {atsScore && (
+            {atsScore && !hideAtsScore && (
               <div
                 ref={atsContainerRef}
                 onMouseEnter={() => setAtsOpen(true)}

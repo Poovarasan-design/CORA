@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
 import sys
@@ -37,7 +39,9 @@ from graph.state import (  # noqa: E402
 )
 from graph.workflow import (  # noqa: E402
     build_cora_graph,
+    career_roadmap_node,
     job_researcher_node,
+    normalize_active_tool,
     router_node,
     stream_chat_reply,
     synthesize_node,
@@ -45,6 +49,7 @@ from graph.workflow import (  # noqa: E402
 )
 from services.auth import get_optional_user  # noqa: E402
 from services.cache import get_cached_json, set_cached_json  # noqa: E402
+from services.career_roadmap import CareerRoadmapResponse  # noqa: E402
 from services.job_researcher import (  # noqa: E402
     CompanyTier,
     ExperienceLevelFilter,
@@ -70,7 +75,69 @@ from services.pdf_parser import (  # noqa: E402
     extract_resume_from_image,
     is_allowed_image_upload,
     parse_resume_pdf,
+    validate_image_upload,
 )
+from services.portfolio_generator import (  # noqa: E402
+    PortfolioFile,
+    PortfolioFilesResponse,
+    generate_portfolio_files,
+)
+
+MAX_BASE64_IMAGE_CHARS = ((MAX_PDF_BYTES + 2) // 3) * 4 + 256
+_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+}
+
+
+def _decode_chat_image(
+    image_data: str | None,
+    mime_type: str | None,
+) -> tuple[bytes, str] | None:
+    """Decode and strictly validate an optional base64 image payload from ChatRequest."""
+    if not image_data or not image_data.strip():
+        return None
+
+    raw = image_data.strip()
+    inferred_mime = (mime_type or "").split(";")[0].strip().lower()
+    if raw.startswith("data:"):
+        header, sep, b64_part = raw.partition(",")
+        if not sep:
+            raise HTTPException(status_code=400, detail="Invalid image data URL.")
+        meta = header[5:].split(";")[0].strip().lower()
+        if meta and not inferred_mime:
+            inferred_mime = meta
+        raw = b64_part
+
+    compact = "".join(raw.split())
+    if len(compact) > MAX_BASE64_IMAGE_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail="Image file exceeds the 5 MB size limit.",
+        )
+
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid base64 image payload.",
+        ) from exc
+
+    ext = _MIME_TO_EXT.get(inferred_mime, ".png")
+    try:
+        canonical_mime = validate_image_upload(
+            decoded,
+            filename=f"attachment{ext}",
+            content_type=inferred_mime or None,
+            subject="image",
+        )
+    except PDFParseError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    return decoded, canonical_mime
 
 # Ensure UTF-8 output on Windows consoles/pipes so serialized loguru JSON never raises cp1252 errors
 if hasattr(sys.stdout, "reconfigure"):
@@ -108,6 +175,9 @@ class ChatRequest(BaseModel):
     verified_facts: list[str] = Field(default_factory=list)
     target_location: str | None = Field(default=None, max_length=160)
     template: ResumeTemplate = "classic"
+    active_tool: Optional[str] = Field(default=None, max_length=64)
+    image_data: Optional[str] = Field(default=None)
+    mime_type: Optional[str] = Field(default=None, max_length=64)
 
 
 class JobOpportunity(BaseModel):
@@ -141,6 +211,8 @@ class ChatResponse(BaseModel):
     jobs: list[JobOpportunity] = Field(default_factory=list)
     target_location: str | None = None
     template: ResumeTemplate | None = None
+    roadmap_data: CareerRoadmapResponse | None = None
+    completed_task_ids: list[str] = Field(default_factory=list)
 
 
 class ParsePdfResponse(BaseModel):
@@ -178,6 +250,15 @@ class ResearchJobsResponse(BaseModel):
     jobs: list[JobOpportunity]
     cached: bool = False
     exact_location: str | None = None
+
+
+class PortfolioGenerateRequest(BaseModel):
+    """Payload accepted by POST /api/portfolio/generate-files."""
+
+    resume_json: dict[str, Any] = Field(default_factory=dict)
+    instructions: Optional[str] = Field(default=None, max_length=2000)
+    existing_files: list[PortfolioFile] = Field(default_factory=list)
+    design_style: Optional[str] = Field(default=None, max_length=64)
 
 
 @asynccontextmanager
@@ -242,6 +323,10 @@ async def chat_endpoint(
             detail="At least one non-empty message is required.",
         )
 
+    requested_tool = (payload.active_tool or "").strip().lower() or None
+    active_tool = normalize_active_tool(payload.active_tool)
+    image_attachment = _decode_chat_image(payload.image_data, payload.mime_type)
+
     try:
         result = await cora_graph.ainvoke(
             {
@@ -258,6 +343,10 @@ async def chat_endpoint(
                 "should_chain_jobs": False,
                 "template": payload.template,
                 "template_changed": False,
+                "active_tool": active_tool,
+                "requested_tool": requested_tool,
+                "image_attachment": image_attachment,
+                "roadmap_data": None,
             }
         )
     except Exception as exc:
@@ -301,6 +390,12 @@ async def chat_endpoint(
             or result.get("next_action") == "change_template"
             else None
         ),
+        roadmap_data=(
+            CareerRoadmapResponse.model_validate(result["roadmap_data"])
+            if result.get("roadmap_data")
+            else None
+        ),
+        completed_task_ids=list(result.get("completed_task_ids") or []),
     )
 
 
@@ -329,6 +424,10 @@ async def chat_stream_endpoint(
             detail="At least one non-empty message is required.",
         )
 
+    requested_tool = (payload.active_tool or "").strip().lower() or None
+    active_tool = normalize_active_tool(payload.active_tool)
+    image_attachment = _decode_chat_image(payload.image_data, payload.mime_type)
+
     initial_state: dict[str, Any] = {
         "messages": trimmed,
         "resume_json": payload.resume_json,
@@ -343,6 +442,10 @@ async def chat_stream_endpoint(
         "should_chain_jobs": False,
         "template": payload.template,
         "template_changed": False,
+        "active_tool": active_tool,
+        "requested_tool": requested_tool,
+        "image_attachment": image_attachment,
+        "roadmap_data": None,
     }
 
     async def event_generator():
@@ -357,13 +460,21 @@ async def chat_stream_endpoint(
                         messages=trimmed,
                         resume_json=payload.resume_json,
                         verified_facts=payload.verified_facts,
+                        active_tool=active_tool,
+                        requested_tool=requested_tool,
+                        image_attachment=image_attachment,
                     ):
                         chunks.append(delta)
                         yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
                 except LLMServiceError:
                     fallback = (
-                        "I'm ready when you are — share your **target role**, paste a project to sharpen, "
-                        "or open **Jobs** to explore matching roles."
+                        "I couldn't inspect your screenshot right now because the vision model is temporarily unavailable. "
+                        "Please try again in a moment, or paste your current LinkedIn headline/About text so I can optimize it right away."
+                        if image_attachment is not None
+                        else (
+                            "I'm ready when you are — share your **target role**, paste a project to sharpen, "
+                            "or open **Jobs** to explore matching roles."
+                        )
                     )
                     chunks = [fallback]
                     yield f"data: {json.dumps({'type': 'delta', 'text': fallback})}\n\n"
@@ -386,6 +497,7 @@ async def chat_stream_endpoint(
                 "edit_resume": "Polishing wording...",
                 "job_researcher": "Searching exact-location openings...",
                 "change_template": "Switching template...",
+                "career_roadmap": "Building your career roadmap...",
             }
             yield f"data: {json.dumps({'type': 'status', 'label': status_map.get(next_action, 'Working...')})}\n\n"
 
@@ -402,6 +514,9 @@ async def chat_stream_endpoint(
                 merged_state = {**merged_state, **update}
             elif next_action == "change_template":
                 update = await template_node(merged_state)  # type: ignore[arg-type]
+                merged_state = {**merged_state, **update}
+            elif next_action == "career_roadmap":
+                update = await career_roadmap_node(merged_state)  # type: ignore[arg-type]
                 merged_state = {**merged_state, **update}
             result = merged_state
             raw_jobs = result.get("jobs") or []
@@ -435,6 +550,12 @@ async def chat_stream_endpoint(
                     or result.get("next_action") == "change_template"
                     else None
                 ),
+                roadmap_data=(
+                    CareerRoadmapResponse.model_validate(result["roadmap_data"])
+                    if result.get("roadmap_data")
+                    else None
+                ),
+                completed_task_ids=list(result.get("completed_task_ids") or []),
             ).model_dump()
             yield f"data: {json.dumps({'type': 'done', **final_payload})}\n\n"
         except Exception as exc:
@@ -711,3 +832,36 @@ async def locations_autocomplete_endpoint(
             suggestions.append(label)
 
     return {"suggestions": suggestions}
+
+
+@app.post(
+    "/api/portfolio/generate-files",
+    response_model=PortfolioFilesResponse,
+    tags=["Portfolio"],
+)
+@limiter.limit("10/minute")
+async def generate_portfolio_files_endpoint(
+    payload: PortfolioGenerateRequest,
+    request: Request,
+    _user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> PortfolioFilesResponse:
+    """Generate or iteratively update a 3-file static portfolio site from resume_json."""
+    try:
+        return await generate_portfolio_files(
+            resume_json=payload.resume_json,
+            instructions=payload.instructions,
+            existing_files=payload.existing_files,
+            design_style=payload.design_style,
+        )
+    except LLMServiceError as exc:
+        logger.exception(f"Portfolio generation failed: {exc}")
+        raise HTTPException(
+            status_code=503,
+            detail="Portfolio generator is temporarily unavailable. Please try again in a moment.",
+        ) from exc
+    except Exception as exc:
+        logger.exception(f"Unexpected error generating portfolio files: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate portfolio files right now.",
+        ) from exc

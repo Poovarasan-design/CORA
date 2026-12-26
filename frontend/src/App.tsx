@@ -13,6 +13,11 @@ import { CoPilotPane } from './components/CoPilotPane'
 import { DownloadMenu } from './components/DownloadMenu'
 import { Navbar } from './components/Navbar'
 import {
+  PORTFOLIO_DESIGN_STYLES,
+  PortfolioOnboardingCard,
+} from './components/PortfolioOnboardingCard'
+import { PortfolioWorkspace } from './components/PortfolioWorkspace'
+import {
   type BuilderTab,
   ResumeBuilderPane,
 } from './components/ResumeBuilderPane'
@@ -32,16 +37,84 @@ import {
   STARTER_PROFILE_OVERRIDES,
 } from './data/mockCoraData'
 import type {
+  CareerRoadmapData,
   ChatMessage,
   CompanyPlaybookId,
   JobOpportunity,
   JobSearchFilters,
+  PortfolioDesignStyle,
+  PortfolioDetailsInput,
+  PortfolioFile,
+  PortfolioFilesResponse,
   ResumeDocument,
   ResumeEntry,
   ResumeSectionKey,
   ResumeTemplateId,
+  ToolkitToolId,
   VerifiedBullet,
 } from './types/cora'
+
+const TOOLKIT_DRAFTING_LABELS: Record<ToolkitToolId, string> = {
+  cover_letter: 'Drafting cover letter...',
+  linkedin_optimizer: 'Optimizing LinkedIn profile...',
+  career_roadmap: 'Building career roadmap...',
+}
+
+const DEFAULT_LINKEDIN_SCREENSHOT_PROMPT =
+  'Optimize my current LinkedIn profile from this screenshot.'
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+function stripTransientMessageFields(msgs: ChatMessage[]): ChatMessage[] {
+  return msgs.map(({ attachedImagePreviewUrl: _drop, ...rest }) => rest)
+}
+
+function resolveImageMimeType(file: File): string | null {
+  const lowerType = (file.type || '').split(';')[0].trim().toLowerCase()
+  if (lowerType === 'image/jpg') return 'image/jpeg'
+  if (
+    lowerType === 'image/png' ||
+    lowerType === 'image/jpeg' ||
+    lowerType === 'image/webp'
+  ) {
+    return lowerType
+  }
+  const lowerName = file.name.toLowerCase()
+  if (lowerName.endsWith('.png')) return 'image/png'
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) {
+    return 'image/jpeg'
+  }
+  if (lowerName.endsWith('.webp')) return 'image/webp'
+  return null
+}
+
+function readFileAsBase64Image(
+  file: File,
+): Promise<{ imageData: string; mimeType: string }> {
+  const mimeType = resolveImageMimeType(file)
+  if (!mimeType) {
+    return Promise.reject(
+      new Error('Please upload a PNG, JPG, JPEG, or WebP image.'),
+    )
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const commaIdx = result.indexOf(',')
+      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : ''
+      if (!base64) {
+        reject(new Error('Could not read the selected image file.'))
+        return
+      }
+      resolve({ imageData: base64, mimeType })
+    }
+    reader.onerror = () => {
+      reject(new Error('Could not read the selected image file.'))
+    }
+    reader.readAsDataURL(file)
+  })
+}
 
 const DEFAULT_JOB_FILTERS: JobSearchFilters = {
   role: '',
@@ -53,7 +126,46 @@ const DEFAULT_JOB_FILTERS: JobSearchFilters = {
 
 const CHAT_HISTORY_STORAGE_KEY = 'cora.chat_history.v1'
 const LIBRARY_ITEMS_STORAGE_KEY = 'cora.library_items.v1'
+const CAREER_ROADMAPS_STORAGE_KEY = 'cora.career_roadmaps.v1'
+const PORTFOLIO_FILES_STORAGE_KEY = 'cora.portfolio_files.v1'
 const TEMPLATE_STORAGE_KEY = 'cora.resume_template.v1'
+
+interface CareerRoadmapRecord {
+  id: string
+  target_role: string
+  roadmap_data: CareerRoadmapData
+  completed_task_ids: string[]
+  updated_at: string
+}
+
+function readStoredRoadmaps(): Record<string, CareerRoadmapRecord> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(CAREER_ROADMAPS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    return parsed as Record<string, CareerRoadmapRecord>
+  } catch {
+    return {}
+  }
+}
+
+function writeStoredRoadmaps(
+  roadmaps: Record<string, CareerRoadmapRecord>,
+): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(
+      CAREER_ROADMAPS_STORAGE_KEY,
+      JSON.stringify(roadmaps),
+    )
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
 const API_BASE_URL = (
   import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000'
 ).replace(/\/+$/, '')
@@ -97,9 +209,12 @@ interface ChatApiResponse {
     | 'edit_resume'
     | 'job_researcher'
     | 'change_template'
+    | 'career_roadmap'
   jobs?: JobOpportunity[]
   target_location?: string | null
   template?: ResumeTemplateId | null
+  roadmap_data?: CareerRoadmapData | null
+  completed_task_ids?: string[]
 }
 
 interface ResearchJobsApiResponse {
@@ -385,6 +500,110 @@ function extractTopSkills(
   }
 }
 
+const PORTFOLIO_INTENT_VERBS =
+  '(?:build|create|make|generate|design|craft|develop|want|need|venum|pannu|pannan|panna|open|launch|turn|convert|setup|show|help|start)'
+
+function isPortfolioIntent(rawText: string): boolean {
+  const text = rawText.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!text || text.length > 220) return false
+  if (!/\bportfolio\b/.test(text)) return false
+
+  if (
+    /^(?:my\s+|a\s+|new\s+)?portfolio(?:\s+(?:website|site|page|builder|workspace))?[!?.]*$/.test(
+      text,
+    ) ||
+    /\bmy\s+portfolio\b/.test(text) ||
+    /\bportfolio\s+(?:website|site|page|builder|workspace|tab)\b/.test(text) ||
+    /\bresume\s+vachu\s+portfolio\b/.test(text)
+  ) {
+    return true
+  }
+
+  const verbBefore = new RegExp(`\\b${PORTFOLIO_INTENT_VERBS}\\b.*\\bportfolio\\b`)
+  const verbAfter = new RegExp(`\\bportfolio\\b.*\\b${PORTFOLIO_INTENT_VERBS}\\b`)
+  return verbBefore.test(text) || verbAfter.test(text)
+}
+
+function inferPortfolioDesignStyle(
+  rawText: string,
+): PortfolioDesignStyle | undefined {
+  const lower = rawText.toLowerCase()
+  if (
+    /\b(?:grand|animated|glassmorph|parallax|wow|flashy|rich)\b/.test(lower)
+  ) {
+    return 'grand_animated'
+  }
+  if (/\b(?:developer dark|dark mode|dark theme|dark minimal|dark)\b/.test(lower)) {
+    return 'developer_dark'
+  }
+  if (/\b(?:editorial|serif|magazine)\b/.test(lower)) {
+    return 'editorial_serif'
+  }
+  if (/\b(?:minimal clean|minimalist|minimal)\b/.test(lower)) {
+    return 'minimal_clean'
+  }
+  return undefined
+}
+
+function buildResumeJsonFromDetails(
+  details: PortfolioDetailsInput,
+): Record<string, unknown> {
+  const skillItems = details.skills
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+
+  const links = [details.github.trim(), details.linkedin.trim()].filter(Boolean)
+
+  const projectLines = details.projects
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  const projects: ResumeEntry[] = []
+  const bullets: VerifiedBullet[] = []
+
+  projectLines.forEach((line, index) => {
+    const match = line.match(/^(.+?)(?:\s+[—–-]\s+|:\s+)(.+)$/)
+    const title = match ? match[1].trim() : line
+    const description = match ? match[2].trim() : ''
+    const entryId = `manual-proj-${index + 1}`
+    projects.push({
+      id: entryId,
+      section: 'projects',
+      title,
+      organization: '',
+      period: '',
+    })
+    if (description) {
+      bullets.push({
+        id: `manual-proj-bullet-${index + 1}`,
+        entryId,
+        probeKey: 'manual_portfolio_details',
+        text: description,
+        sourceFact: line,
+        isLiveVerified: true,
+      })
+    }
+  })
+
+  return {
+    candidateName: details.name.trim(),
+    headline: details.targetRole.trim(),
+    email: details.email.trim(),
+    phone: '',
+    location: '',
+    links,
+    summary: details.bio.trim(),
+    skills:
+      skillItems.length > 0 ? [{ category: 'Skills', items: skillItems }] : [],
+    experience: [],
+    projects,
+    education: [],
+    bullets,
+  }
+}
+
 export function App() {
   const [profileMode, setProfileMode] = useState<ProfileMode>('starter')
   const [playbookId, setPlaybookId] = useState<CompanyPlaybookId | null>(null)
@@ -412,6 +631,7 @@ export function App() {
     createWelcomeMessage(),
   ])
   const [draftInput, setDraftInput] = useState('')
+  const [activeTool, setActiveTool] = useState<ToolkitToolId | null>(null)
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [libraryOpen, setLibraryOpen] = useState(false)
@@ -438,6 +658,22 @@ export function App() {
   const [template, setTemplate] = useState<ResumeTemplateId>('classic')
   const [activeTab, setActiveTab] = useState<BuilderTab>('page')
   const [mobileView, setMobileView] = useState<'chat' | 'resume'>('chat')
+  const [portfolioMobileView, setPortfolioMobileView] = useState<
+    'chat' | 'workspace'
+  >('workspace')
+  const [portfolioFiles, setPortfolioFiles] = useState<PortfolioFile[]>(() =>
+    readStorageArray<PortfolioFile>(PORTFOLIO_FILES_STORAGE_KEY),
+  )
+  const [portfolioMessages, setPortfolioMessages] = useState<ChatMessage[]>([])
+  const [portfolioDraftInput, setPortfolioDraftInput] = useState('')
+  const [isGeneratingPortfolio, setIsGeneratingPortfolio] = useState(false)
+  const [portfolioError, setPortfolioError] = useState<string | null>(null)
+  const [portfolioDesignStyle, setPortfolioDesignStyle] =
+    useState<PortfolioDesignStyle>('grand_animated')
+  const [portfolioManualResume, setPortfolioManualResume] = useState<Record<
+    string,
+    unknown
+  > | null>(null)
   const [hasUnseenResumeUpdate, setHasUnseenResumeUpdate] = useState(false)
   const [resumeUpdatePulse, setResumeUpdatePulse] = useState(false)
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
@@ -457,6 +693,7 @@ export function App() {
   const previousUserIdRef = useRef<string | null>(null)
   const mobileViewRef = useRef<'chat' | 'resume'>('chat')
   const jobRoleEditedRef = useRef(false)
+  const previewObjectUrlsRef = useRef<string[]>([])
 
   const [chatHistory, setChatHistory] = useState<ChatHistoryItem[]>(() =>
     readStorageArray<ChatHistoryItem>(CHAT_HISTORY_STORAGE_KEY),
@@ -464,6 +701,19 @@ export function App() {
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>(() =>
     readStorageArray<LibraryItem>(LIBRARY_ITEMS_STORAGE_KEY),
   )
+  const [roadmapsById, setRoadmapsById] = useState<
+    Record<string, CareerRoadmapRecord>
+  >(() => readStoredRoadmaps())
+
+  const completedTasksByRoadmap = useMemo<Record<string, string[]>>(() => {
+    const map: Record<string, string[]> = {}
+    for (const [id, record] of Object.entries(roadmapsById)) {
+      map[id] = Array.isArray(record.completed_task_ids)
+        ? record.completed_task_ids
+        : []
+    }
+    return map
+  }, [roadmapsById])
 
   const liveResumeData = useMemo(() => {
     if (remoteResumeData) {
@@ -574,6 +824,17 @@ export function App() {
   }, [authInitialized, authUser, isGuestMode, libraryItems])
 
   useEffect(() => {
+    if (authInitialized && !authUser && isGuestMode) {
+      writeStoredRoadmaps(roadmapsById)
+    }
+  }, [authInitialized, authUser, isGuestMode, roadmapsById])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    writeStorageArray(PORTFOLIO_FILES_STORAGE_KEY, portfolioFiles)
+  }, [portfolioFiles])
+
+  useEffect(() => {
     if (!supabase) return
     const client = supabase
     let cancelled = false
@@ -587,6 +848,7 @@ export function App() {
         setActiveTab('page')
         setChatHistory(readStorageArray<ChatHistoryItem>(CHAT_HISTORY_STORAGE_KEY))
         setLibraryItems(readStorageArray<LibraryItem>(LIBRARY_ITEMS_STORAGE_KEY))
+        setRoadmapsById(readStoredRoadmaps())
         setAuthInitialized(true)
         return
       }
@@ -618,6 +880,7 @@ export function App() {
         setCustomBullets([])
         setMessages([createWelcomeMessage()])
         setDraftInput('')
+        setActiveTool(null)
         setVerifiedFacts([])
         setRemoteResumeData(null)
         setActiveChatId(null)
@@ -638,13 +901,20 @@ export function App() {
         setLibraryOpen(false)
         setChatHistory([])
         setLibraryItems([])
+        setRoadmapsById({})
+        setPortfolioFiles([])
+        setPortfolioMessages([])
+        setPortfolioDraftInput('')
+        setPortfolioError(null)
+        setPortfolioDesignStyle('grand_animated')
+        setPortfolioManualResume(null)
       }
 
       setAuthInitialized(true)
 
       if (!isUserTransition) return
 
-      const [sessionsRes, libraryRes] = await Promise.all([
+      const [sessionsRes, libraryRes, roadmapsRes] = await Promise.all([
         client
           .from('sessions')
           .select('id, title, messages, resume_json, verified_facts, updated_at')
@@ -657,9 +927,34 @@ export function App() {
           )
           .eq('user_id', user.id)
           .order('updated_at', { ascending: false }),
+        client
+          .from('career_roadmaps')
+          .select('id, target_role, roadmap_data, completed_task_ids, updated_at')
+          .eq('user_id', user.id)
+          .order('updated_at', { ascending: false }),
       ])
 
       if (cancelled) return
+
+      if (!roadmapsRes.error && Array.isArray(roadmapsRes.data)) {
+        const mappedRoadmaps: Record<string, CareerRoadmapRecord> = {}
+        for (const row of roadmapsRes.data) {
+          const rowId = String(row.id)
+          if (!row.roadmap_data || typeof row.roadmap_data !== 'object') {
+            continue
+          }
+          mappedRoadmaps[rowId] = {
+            id: rowId,
+            target_role: String(row.target_role || ''),
+            roadmap_data: row.roadmap_data as CareerRoadmapData,
+            completed_task_ids: Array.isArray(row.completed_task_ids)
+              ? row.completed_task_ids.map((id) => String(id))
+              : [],
+            updated_at: String(row.updated_at),
+          }
+        }
+        setRoadmapsById(mappedRoadmaps)
+      }
 
       if (!sessionsRes.error && Array.isArray(sessionsRes.data)) {
         const mappedChats: ChatHistoryItem[] = sessionsRes.data.map((row) => {
@@ -764,6 +1059,10 @@ export function App() {
       if (hoverPreviewTimerRef.current !== null) {
         window.clearTimeout(hoverPreviewTimerRef.current)
       }
+      for (const url of previewObjectUrlsRef.current) {
+        URL.revokeObjectURL(url)
+      }
+      previewObjectUrlsRef.current = []
     }
   }, [])
 
@@ -853,7 +1152,7 @@ export function App() {
       id: item.id,
       user_id: authUser.id,
       title: item.title,
-      messages: item.messages,
+      messages: stripTransientMessageFields(item.messages),
       resume_json: {
         ...item.resume_json,
         template:
@@ -863,6 +1162,41 @@ export function App() {
       verified_facts: item.session_state.verifiedFacts ?? [],
       updated_at: item.updated_at,
     })
+  }
+
+  function syncCareerRoadmapToSupabase(record: CareerRoadmapRecord) {
+    if (!supabase || !authUser) return
+    void supabase.from('career_roadmaps').upsert({
+      id: record.id,
+      user_id: authUser.id,
+      target_role: record.target_role,
+      roadmap_data: record.roadmap_data,
+      completed_task_ids: record.completed_task_ids,
+      updated_at: record.updated_at,
+    })
+  }
+
+  function handleToggleRoadmapTask(
+    roadmapId: string,
+    taskId: string,
+    roadmapData: CareerRoadmapData,
+  ) {
+    const existing = roadmapsById[roadmapId]
+    const currentIds = Array.isArray(existing?.completed_task_ids)
+      ? existing.completed_task_ids
+      : []
+    const nextIds = currentIds.includes(taskId)
+      ? currentIds.filter((id) => id !== taskId)
+      : [...currentIds, taskId]
+    const updated: CareerRoadmapRecord = {
+      id: roadmapId,
+      target_role: roadmapData.target_role,
+      roadmap_data: roadmapData,
+      completed_task_ids: nextIds,
+      updated_at: new Date().toISOString(),
+    }
+    setRoadmapsById((prev) => ({ ...prev, [roadmapId]: updated }))
+    syncCareerRoadmapToSupabase(updated)
   }
 
   function syncLibraryItemToSupabase(item: LibraryItem) {
@@ -914,7 +1248,7 @@ export function App() {
         title: buildChatTitle(nextMessages),
         created_at: existing?.created_at ?? now,
         updated_at: now,
-        messages: nextMessages,
+        messages: stripTransientMessageFields(nextMessages),
         resume_json: resume,
         bullets,
         session_state: nextState,
@@ -984,7 +1318,7 @@ export function App() {
       title: buildChatTitle(messages),
       created_at: existing?.created_at ?? now,
       updated_at: now,
-      messages,
+      messages: stripTransientMessageFields(messages),
       resume_json: liveResumeData.resume,
       bullets: liveResumeData.bullets,
       session_state: currentSessionState,
@@ -1009,6 +1343,7 @@ export function App() {
     setCustomBullets([])
     setMessages([createWelcomeMessage()])
     setDraftInput('')
+    setActiveTool(null)
     setVerifiedFacts([])
     setRemoteResumeData(null)
     setActiveChatId(null)
@@ -1049,6 +1384,7 @@ export function App() {
     applySessionState(target.session_state)
     setMessages(target.messages)
     setDraftInput('')
+    setActiveTool(null)
     setAttachedFileName(null)
     setActiveChatId(target.id)
     setActiveLibraryId(null)
@@ -1336,6 +1672,7 @@ export function App() {
     setTemplate(readStoredTemplate())
     setChatHistory(readStorageArray<ChatHistoryItem>(CHAT_HISTORY_STORAGE_KEY))
     setLibraryItems(readStorageArray<LibraryItem>(LIBRARY_ITEMS_STORAGE_KEY))
+    setRoadmapsById(readStoredRoadmaps())
     setMenuOpen(false)
     setLibraryOpen(false)
     setIsGuestMode(true)
@@ -1348,6 +1685,13 @@ export function App() {
     }
     setAuthUser(null)
     setIsGuestMode(false)
+    setRoadmapsById({})
+    setPortfolioFiles([])
+    setPortfolioMessages([])
+    setPortfolioDraftInput('')
+    setPortfolioError(null)
+    setPortfolioDesignStyle('grand_animated')
+    setPortfolioManualResume(null)
     resetWorkspaceState()
     setMenuOpen(false)
     setLibraryOpen(false)
@@ -1366,17 +1710,29 @@ export function App() {
       forceSend?: boolean
       targetLocationOverride?: string
       attachedFileNameOverride?: string
+      attachedImagePreviewUrl?: string
+      activeToolOverride?: ToolkitToolId | null
+      imagePayload?: { imageData: string; mimeType: string }
     },
   ) {
     if (isDrafting && !options?.forceSend) return
     const textToSend = (overrideText ?? draftInput).trim()
-    if (!textToSend && !attachedFileName) return
+    if (!textToSend && !attachedFileName && !options?.imagePayload) return
 
     const effectiveContent =
-      textToSend || `Uploaded ${attachedFileName} for ATS review.`
+      textToSend ||
+      (options?.imagePayload
+        ? DEFAULT_LINKEDIN_SCREENSHOT_PROMPT
+        : `Uploaded ${attachedFileName} for ATS review.`)
     const sentJobLocation = (
       options?.targetLocationOverride ?? jobLocation
     ).trim()
+    const sentActiveTool: ToolkitToolId | null =
+      options?.activeToolOverride !== undefined
+        ? options.activeToolOverride
+        : overrideText
+          ? null
+          : activeTool
 
     const snapshotState: ResumeSessionState = options?.baseState ?? {
       profileMode,
@@ -1392,6 +1748,45 @@ export function App() {
     }
     const snapshotResumeData = options?.resumeData ?? liveResumeData
     const snapshotVerifiedFacts = options?.verifiedFacts ?? verifiedFacts
+
+    // Auto-switch from main dashboard chat to Portfolio Workspace on portfolio intent
+    if (
+      !sentActiveTool &&
+      !options?.imagePayload &&
+      isPortfolioIntent(effectiveContent)
+    ) {
+      const inferredStyle = inferPortfolioDesignStyle(effectiveContent)
+      const effectiveStyle = inferredStyle ?? portfolioDesignStyle
+      if (inferredStyle) {
+        setPortfolioDesignStyle(inferredStyle)
+      }
+      if (!overrideText) {
+        setDraftInput('')
+      }
+      if (attachedFileName && !options?.attachedFileNameOverride) {
+        setAttachedFileName(null)
+      }
+      setActiveTab('portfolio')
+      const hasResume = hasSavedResumeContent(
+        snapshotResumeData.resume,
+        snapshotResumeData.bullets,
+      )
+      if (hasResume) {
+        setPortfolioManualResume(null)
+        setPortfolioMobileView('workspace')
+        void handleGeneratePortfolio(effectiveContent, {
+          forceFresh: portfolioFiles.length === 0,
+          resumeOverride: {
+            ...snapshotResumeData.resume,
+            bullets: snapshotResumeData.bullets,
+          },
+          designStyleOverride: effectiveStyle,
+        })
+      } else {
+        setPortfolioMobileView('chat')
+      }
+      return
+    }
     const snapshotAttachedFile = options?.skipAppendUserMessage
       ? null
       : (options?.attachedFileNameOverride ?? attachedFileName)
@@ -1402,6 +1797,8 @@ export function App() {
       role: 'user',
       content: effectiveContent,
       attachedFileName: snapshotAttachedFile ?? undefined,
+      attachedImagePreviewUrl: options?.attachedImagePreviewUrl,
+      activeTool: sentActiveTool ?? undefined,
     }
 
     const pendingMessages = options?.skipAppendUserMessage
@@ -1416,9 +1813,16 @@ export function App() {
     }
     setHasUserActivity(true)
     setIsDrafting(true)
-    setDraftingLabel('Drafting')
+    setDraftingLabel(
+      sentActiveTool === 'linkedin_optimizer' && options?.imagePayload
+        ? 'Analyzing LinkedIn profile...'
+        : sentActiveTool
+          ? TOOLKIT_DRAFTING_LABELS[sentActiveTool]
+          : 'Drafting',
+    )
     if (!overrideText) {
       setDraftInput('')
+      setActiveTool(null)
     }
     if (snapshotAttachedFile && !options?.attachedFileNameOverride) {
       setAttachedFileName(null)
@@ -1450,11 +1854,27 @@ export function App() {
           verified_facts: snapshotVerifiedFacts,
           target_location: sentJobLocation || undefined,
           template: snapshotState.template ?? template,
+          active_tool: sentActiveTool ?? undefined,
+          image_data: options?.imagePayload?.imageData,
+          mime_type: options?.imagePayload?.mimeType,
         }),
       })
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`)
+        let serverDetail: string | null = null
+        try {
+          const errBody = (await response.json()) as { detail?: string }
+          if (errBody?.detail) {
+            serverDetail = errBody.detail
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+        const httpErr = new Error(serverDetail ?? `HTTP ${response.status}`)
+        if (serverDetail) {
+          httpErr.name = 'CoraApiError'
+        }
+        throw httpErr
       }
 
       let data: ChatApiResponse | null = null
@@ -1549,10 +1969,39 @@ export function App() {
           }
         : nextResumeData
 
+      const rawRoadmap = data.roadmap_data
+      const roadmapData =
+        rawRoadmap &&
+        typeof rawRoadmap === 'object' &&
+        Array.isArray(rawRoadmap.phases) &&
+        rawRoadmap.phases.length > 0
+          ? rawRoadmap
+          : undefined
+      const roadmapId = roadmapData ? createUuid() : undefined
+
+      if (roadmapData && roadmapId) {
+        const nextRoadmapRecord: CareerRoadmapRecord = {
+          id: roadmapId,
+          target_role: roadmapData.target_role,
+          roadmap_data: roadmapData,
+          completed_task_ids: Array.isArray(data.completed_task_ids)
+            ? data.completed_task_ids.map((id) => String(id))
+            : [],
+          updated_at: new Date().toISOString(),
+        }
+        setRoadmapsById((prev) => ({
+          ...prev,
+          [roadmapId]: nextRoadmapRecord,
+        }))
+        syncCareerRoadmapToSupabase(nextRoadmapRecord)
+      }
+
       const assistantMsg: ChatMessage = {
         id: `assistant-${Date.now() + 1}`,
         role: 'assistant',
         content: data.reply,
+        roadmapId,
+        roadmapData,
         statusLabel:
           data.action_taken === 'change_template' && switchedTemplate
             ? `Switched to ${TEMPLATE_LABELS[switchedTemplate]} Layout`
@@ -1628,7 +2077,10 @@ export function App() {
       const errorMsg: ChatMessage = {
         id: `assistant-${Date.now() + 1}`,
         role: 'assistant',
-        content: `Unable to reach the CORA backend at ${API_BASE_URL}. Start the FastAPI server (\`uvicorn main:app --reload\`) and try again.`,
+        content:
+          error instanceof Error && error.name === 'CoraApiError'
+            ? error.message
+            : `Unable to reach the CORA backend at ${API_BASE_URL}. Start the FastAPI server (\`uvicorn main:app --reload\`) and try again.`,
       }
       const finalMessages = [...pendingMessages, errorMsg]
       setMessages(finalMessages)
@@ -1661,10 +2113,15 @@ export function App() {
     void handleSendMessage(trimmed, {
       baseMessages: truncatedBase,
       attachedFileNameOverride: targetMsg.attachedFileName,
+      activeToolOverride: targetMsg.activeTool ?? null,
     })
   }
 
-  async function handleAttachPdf(file: File, userMessage?: string) {
+  async function handleAttachPdf(
+    file: File,
+    userMessage?: string,
+    tool?: ToolkitToolId | null,
+  ) {
     if (isDrafting) return
 
     const snapshotState: ResumeSessionState = {
@@ -1686,22 +2143,77 @@ export function App() {
       lowerName.endsWith('.pdf') || file.type === 'application/pdf'
     const isImage =
       /\.(png|jpe?g|webp)$/i.test(lowerName) ||
-      ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+      ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)
     const fileLabel = isImage ? 'image' : 'PDF'
     const trimmedMessage = (userMessage ?? '').trim()
     const hasCustomMessage = trimmedMessage.length > 0
+
+    // LinkedIn Optimizer Mode 2: analyze screenshot directly via Gemini multimodal chat
+    if (tool === 'linkedin_optimizer' && isImage) {
+      if (file.size === 0 || file.size > MAX_UPLOAD_BYTES) {
+        const msg =
+          file.size === 0
+            ? 'The selected image file is empty. Please choose a valid PNG, JPG, JPEG, or WebP screenshot.'
+            : 'That image exceeds the 5 MB upload limit. Please upload a smaller screenshot.'
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant-${Date.now() + 1}`,
+            role: 'assistant',
+            content: msg,
+          },
+        ])
+        return
+      }
+      try {
+        const imagePayload = await readFileAsBase64Image(file)
+        const previewUrl = URL.createObjectURL(file)
+        previewObjectUrlsRef.current.push(previewUrl)
+        setActiveTool(null)
+        await handleSendMessage(
+          trimmedMessage || DEFAULT_LINKEDIN_SCREENSHOT_PROMPT,
+          {
+            activeToolOverride: 'linkedin_optimizer',
+            attachedFileNameOverride: file.name,
+            attachedImagePreviewUrl: previewUrl,
+            imagePayload,
+          },
+        )
+      } catch (err) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant-${Date.now() + 1}`,
+            role: 'assistant',
+            content:
+              err instanceof Error
+                ? err.message
+                : 'Unable to read the selected screenshot. Please try another PNG, JPG, or WebP image.',
+          },
+        ])
+      }
+      return
+    }
+
+    const sentActiveTool: ToolkitToolId | null = hasCustomMessage
+      ? (tool ?? null)
+      : null
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: 'user',
       content: hasCustomMessage ? trimmedMessage : `Uploaded ${file.name}`,
       attachedFileName: file.name,
+      activeTool: sentActiveTool ?? undefined,
     }
 
     const pendingMessages = [...messages, userMsg]
     setMessages(pendingMessages)
     setHasUserActivity(true)
     setAttachedFileName(null)
+    if (sentActiveTool) {
+      setActiveTool(null)
+    }
 
     const maxUploadBytes = 5 * 1024 * 1024
     if (!isPdf && !isImage) {
@@ -1881,6 +2393,7 @@ export function App() {
           skipAppendUserMessage: true,
           forceSend: true,
           targetLocationOverride: effectiveJobLocation,
+          activeToolOverride: sentActiveTool,
         })
       }
     } catch (error) {
@@ -2126,6 +2639,134 @@ export function App() {
     liveResumeData.resume.projects.length > 0 ||
     liveResumeData.resume.education.length > 0
 
+  async function handleGeneratePortfolio(
+    overrideInstructions?: string,
+    options?: {
+      forceFresh?: boolean
+      resumeOverride?: Record<string, unknown>
+      designStyleOverride?: PortfolioDesignStyle
+      userLabel?: string
+    },
+  ) {
+    if (isGeneratingPortfolio) return
+    const selectedStyle =
+      options?.designStyleOverride ?? portfolioDesignStyle
+    const selectedStyleLabel =
+      PORTFOLIO_DESIGN_STYLES.find((s) => s.id === selectedStyle)?.label ??
+      'Minimal Clean'
+    const isFromToolbar =
+      overrideInstructions === undefined &&
+      Boolean(options?.forceFresh) &&
+      !options?.userLabel
+    const rawInstructions = isFromToolbar
+      ? ''
+      : (overrideInstructions ?? portfolioDraftInput).trim()
+    const userBubbleText = options?.userLabel
+      ? options.userLabel
+      : isFromToolbar
+        ? portfolioFiles.length > 0
+          ? `Regenerate portfolio (${selectedStyleLabel}).`
+          : `Generate my portfolio website (${selectedStyleLabel}).`
+        : rawInstructions ||
+          `Generate my portfolio website (${selectedStyleLabel}).`
+
+    const resumePayload =
+      options?.resumeOverride ??
+      portfolioManualResume ?? {
+        ...liveResumeData.resume,
+        bullets: liveResumeData.bullets,
+      }
+
+    const userMsg: ChatMessage = {
+      id: `pf-user-${Date.now()}`,
+      role: 'user',
+      content: userBubbleText,
+    }
+
+    setPortfolioMessages((prev) => [...prev, userMsg])
+    if (
+      overrideInstructions === undefined &&
+      !isFromToolbar &&
+      !options?.userLabel
+    ) {
+      setPortfolioDraftInput('')
+    }
+    setPortfolioError(null)
+    setIsGeneratingPortfolio(true)
+    setPortfolioMobileView('workspace')
+
+    try {
+      const authHeaders = await getAuthHeaders()
+      const response = await fetch(
+        `${API_BASE_URL}/api/portfolio/generate-files`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            resume_json: resumePayload,
+            design_style: selectedStyle,
+            instructions: rawInstructions || undefined,
+            existing_files: options?.forceFresh ? [] : portfolioFiles,
+          }),
+        },
+      )
+
+      if (!response.ok) {
+        let detail = `Unable to generate portfolio (HTTP ${response.status}).`
+        try {
+          const errBody = (await response.json()) as { detail?: string }
+          if (errBody?.detail) detail = errBody.detail
+        } catch {
+          // Ignore non-JSON error body
+        }
+        setPortfolioError(detail)
+        setPortfolioMessages((prev) => [
+          ...prev,
+          {
+            id: `pf-assistant-${Date.now() + 1}`,
+            role: 'assistant',
+            content: detail,
+          },
+        ])
+        return
+      }
+
+      const data = (await response.json()) as PortfolioFilesResponse
+      const nextFiles = Array.isArray(data.files) ? data.files : []
+      if (nextFiles.length === 0) {
+        throw new Error('No portfolio files were returned.')
+      }
+      setPortfolioFiles(nextFiles)
+      setPortfolioMessages((prev) => [
+        ...prev,
+        {
+          id: `pf-assistant-${Date.now() + 1}`,
+          role: 'assistant',
+          content:
+            data.summary ||
+            'Generated your responsive 3-file portfolio website.',
+          statusLabel: `Updated ${nextFiles.length} files`,
+        },
+      ])
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : `Unable to reach backend at ${API_BASE_URL} to generate portfolio files.`
+      setPortfolioError(msg)
+      setPortfolioMessages((prev) => [
+        ...prev,
+        {
+          id: `pf-assistant-${Date.now() + 1}`,
+          role: 'assistant',
+          content: msg,
+        },
+      ])
+    } finally {
+      setIsGeneratingPortfolio(false)
+    }
+  }
+
   function switchMobileView(nextView: 'chat' | 'resume') {
     setMobileView(nextView)
     if (nextView === 'resume') {
@@ -2141,12 +2782,56 @@ export function App() {
         userDisplayName={userDisplayName}
         isMenuOpen={menuOpen}
         atsScore={atsScore}
+        hideAtsScore={activeTab === 'portfolio'}
         onOpenMenu={() => setMenuOpen(true)}
         onSignOut={() => void handleSignOut()}
         onNewSession={handleNewChat}
       />
 
       {/* Mobile / Tablet Sub-Header Control Bar (< lg) */}
+      {activeTab === 'portfolio' ? (
+        <div className="no-print relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#FAF9F6] px-3 py-2 lg:hidden">
+          <div
+            role="tablist"
+            aria-label="Switch between Portfolio Chat and Workspace"
+            className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={portfolioMobileView === 'chat'}
+              onClick={() => setPortfolioMobileView('chat')}
+              className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors duration-150 ${
+                portfolioMobileView === 'chat'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Chat
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={portfolioMobileView === 'workspace'}
+              onClick={() => setPortfolioMobileView('workspace')}
+              className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors duration-150 ${
+                portfolioMobileView === 'workspace'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Workspace
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('page')}
+            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Back to Resume
+          </button>
+        </div>
+      ) : (
       <div className="no-print relative z-20 shrink-0 border-b border-[#E2E8F0] bg-[#FAF9F6] px-3 pt-2 pb-1.5 lg:hidden">
         <div className="flex items-center justify-between gap-2">
           <div
@@ -2227,8 +2912,99 @@ export function App() {
           </p>
         )}
       </div>
+      )}
 
-      <main className="print-reset relative mx-auto flex-1 min-h-0 w-full max-w-[1440px] overflow-hidden p-2.5 sm:p-4">
+      <main
+        className={`print-reset relative flex-1 min-h-0 w-full overflow-hidden ${
+          activeTab === 'portfolio'
+            ? ''
+            : 'mx-auto max-w-[1440px] p-2.5 sm:p-4'
+        }`}
+      >
+        {activeTab === 'portfolio' ? (
+          <div className="no-print flex h-full min-h-0 w-full overflow-hidden bg-white">
+            {/* Left Pane: Compact VS Code–Style Side Chat (~296px so Live Preview gets ~980px desktop width) */}
+            <div
+              className={`h-full min-h-0 shrink-0 flex-col lg:flex lg:w-[290px] xl:w-[300px] ${
+                portfolioMobileView === 'chat' ? 'flex w-full' : 'hidden'
+              }`}
+            >
+              <CoPilotPane
+                variant="portfolio"
+                onBackToResume={() => setActiveTab('page')}
+                messages={portfolioMessages}
+                draftInput={portfolioDraftInput}
+                attachedFileName={attachedFileName}
+                activeTool={null}
+                isMenuOpen={menuOpen}
+                isDrafting={isGeneratingPortfolio}
+                draftingLabel="Building portfolio..."
+                firstName={userFirstName}
+                menuButtonRef={menuButtonRef}
+                onOpenMenu={() => setMenuOpen(true)}
+                onChangeDraft={setPortfolioDraftInput}
+                onSendMessage={(overrideText) =>
+                  void handleGeneratePortfolio(overrideText)
+                }
+                onAttachPdf={handleAttachPdf}
+                onRemovePdf={() => setAttachedFileName(null)}
+                onPasteResumeText={handlePasteResumeText}
+                onLoadSampleProfile={handleLoadSampleProfile}
+                portfolioOnboardingSlot={
+                  <PortfolioOnboardingCard
+                    hasResumeData={canExportResume}
+                    designStyle={portfolioDesignStyle}
+                    isGenerating={isGeneratingPortfolio}
+                    onChangeDesignStyle={setPortfolioDesignStyle}
+                    onUseResume={() => {
+                      setPortfolioManualResume(null)
+                      void handleGeneratePortfolio(undefined, {
+                        forceFresh: true,
+                        resumeOverride: {
+                          ...liveResumeData.resume,
+                          bullets: liveResumeData.bullets,
+                        },
+                        designStyleOverride: portfolioDesignStyle,
+                        userLabel:
+                          'Build a grand, flagship portfolio from my active resume.',
+                      })
+                    }}
+                    onSubmitDetails={(details) => {
+                      const manualResume = buildResumeJsonFromDetails(details)
+                      setPortfolioManualResume(manualResume)
+                      const who = details.name.trim()
+                        ? ` for ${details.name.trim()}`
+                        : ''
+                      void handleGeneratePortfolio(undefined, {
+                        forceFresh: true,
+                        resumeOverride: manualResume,
+                        designStyleOverride: portfolioDesignStyle,
+                        userLabel: `Build a grand, flagship portfolio${who} using my entered details.`,
+                      })
+                    }}
+                  />
+                }
+              />
+            </div>
+
+            {/* Middle/Right Pane: File Explorer Strip + Code/Preview Workspace */}
+            <div
+              className={`min-h-0 min-w-0 flex-1 flex-col lg:flex ${
+                portfolioMobileView === 'workspace' ? 'flex' : 'hidden'
+              }`}
+            >
+              <PortfolioWorkspace
+                files={portfolioFiles}
+                candidateName={liveResumeData.resume.candidateName}
+                isGenerating={isGeneratingPortfolio}
+                error={portfolioError}
+                onGenerate={() =>
+                  void handleGeneratePortfolio(undefined, { forceFresh: true })
+                }
+              />
+            </div>
+          </div>
+        ) : (
         <div className="print-reset relative h-full min-h-0 overflow-hidden lg:grid lg:grid-cols-2 lg:grid-rows-1 lg:items-stretch lg:gap-4">
           <div
             inert={isMobileViewport && mobileView !== 'chat'}
@@ -2242,6 +3018,8 @@ export function App() {
               messages={messages}
               draftInput={draftInput}
               attachedFileName={attachedFileName}
+              activeTool={activeTool}
+              completedTasksByRoadmap={completedTasksByRoadmap}
               isMenuOpen={menuOpen}
               isDrafting={isDrafting}
               draftingLabel={draftingLabel}
@@ -2249,6 +3027,8 @@ export function App() {
               menuButtonRef={menuButtonRef}
               onOpenMenu={() => setMenuOpen(true)}
               onChangeDraft={setDraftInput}
+              onChangeActiveTool={setActiveTool}
+              onToggleRoadmapTask={handleToggleRoadmapTask}
               onSendMessage={handleSendMessage}
               onEditMessage={handleEditMessage}
               onAttachPdf={handleAttachPdf}
@@ -2298,6 +3078,7 @@ export function App() {
             />
           </div>
         </div>
+        )}
 
         {/* Slide-Over Menu Drawer (Global overlay with inline Library view on < lg; left-panel Menu on lg+) */}
         <aside

@@ -25,7 +25,7 @@ import type {
   WorkModeFilter,
 } from '../types/cora'
 
-export type BuilderTab = 'page' | 'jobs'
+export type BuilderTab = 'page' | 'jobs' | 'portfolio'
 
 const TEMPLATE_OPTIONS: readonly { id: ResumeTemplateId; label: string }[] = [
   { id: 'classic', label: 'Classic' },
@@ -774,7 +774,7 @@ export function ResumeBuilderPane({
     resume.education.length > 0
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    const order: BuilderTab[] = ['page', 'jobs']
+    const order: BuilderTab[] = ['page', 'jobs', 'portfolio']
     const currentIndex = order.indexOf(activeTab)
     if (event.key === 'ArrowRight') {
       event.preventDefault()
@@ -847,6 +847,22 @@ export function ResumeBuilderPane({
             }`}
           >
             Jobs
+          </button>
+
+          <button
+            id="tab-portfolio"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'portfolio'}
+            onClick={() => setActiveTab('portfolio')}
+            onKeyDown={handleTabKeyDown}
+            className={`relative shrink-0 whitespace-nowrap pb-2.5 text-xs font-semibold transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none ${
+              activeTab === 'portfolio'
+                ? 'text-cora-slate after:absolute after:inset-x-0 after:bottom-0 after:border-b-2 after:border-cora-indigo'
+                : 'text-slate-500 hover:text-cora-slate'
+            }`}
+          >
+            Portfolio
           </button>
         </div>
       </div>
