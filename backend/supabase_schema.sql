@@ -102,3 +102,42 @@ create policy "career_roadmaps_update_own"
 create policy "career_roadmaps_delete_own"
   on public.career_roadmaps for delete
   using (auth.uid() = user_id);
+
+-- 4. Job Application Tracker
+create table if not exists public.job_applications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  company text not null,
+  role text not null,
+  location text not null default '',
+  job_url text not null default '',
+  status text not null default 'Saved'
+    check (status in ('Saved', 'Applied', 'Interview', 'Offer', 'Rejected')),
+  applied_date date,
+  salary text not null default '',
+  notes text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_job_applications_user_created
+  on public.job_applications (user_id, created_at desc);
+
+alter table public.job_applications enable row level security;
+
+create policy "job_applications_select_own"
+  on public.job_applications for select
+  using (auth.uid() = user_id);
+
+create policy "job_applications_insert_own"
+  on public.job_applications for insert
+  with check (auth.uid() = user_id);
+
+create policy "job_applications_update_own"
+  on public.job_applications for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create policy "job_applications_delete_own"
+  on public.job_applications for delete
+  using (auth.uid() = user_id);

@@ -70,6 +70,7 @@ export interface PortfolioDetailsInput {
   email: string
   github: string
   linkedin: string
+  customDesignPrompt?: string
 }
 
 export interface PortfolioFile {
@@ -186,4 +187,39 @@ export interface JobOpportunity {
   apply_url: string
   link_type?: JobLinkType
   apply_source?: string
+}
+
+export type JobApplicationStatus =
+  | 'Saved'
+  | 'Applied'
+  | 'Interview'
+  | 'Offer'
+  | 'Rejected'
+
+export type JobsSubTab = 'search' | 'applications'
+
+export interface JobApplication {
+  id: string
+  user_id?: string
+  company: string
+  role: string
+  location: string
+  job_url: string
+  status: JobApplicationStatus
+  applied_date: string | null
+  salary: string
+  notes: string
+  created_at: string
+  updated_at?: string | null
+}
+
+export interface JobApplicationInput {
+  company: string
+  role: string
+  location?: string
+  job_url?: string
+  status?: JobApplicationStatus
+  applied_date?: string | null
+  salary?: string
+  notes?: string
 }

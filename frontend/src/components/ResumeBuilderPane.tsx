@@ -4,6 +4,7 @@ import {
   Briefcase,
   Check,
   MapPin,
+  Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -11,12 +12,17 @@ import {
   X,
 } from 'lucide-react'
 import { DownloadMenu } from './DownloadMenu'
+import { JobApplicationTracker } from './JobApplicationTracker'
 import { renderFormattedText } from '../lib/formatResumeText'
+import { isJobTracked } from '../lib/jobApplications'
 import type {
   CompanyTier,
   ExperienceLevelFilter,
+  JobApplication,
+  JobApplicationInput,
   JobOpportunity,
   JobSearchFilters,
+  JobsSubTab,
   JobTypeFilter,
   ResumeDocument,
   ResumeSectionKey,
@@ -517,6 +523,20 @@ interface ResumeBuilderPaneProps {
   onBroadenJobSearch?: () => void
   onFindMatchingJobs?: () => void
   onTailorJob?: (job: JobOpportunity) => void
+  jobsSubTab?: JobsSubTab
+  onJobsSubTabChange?: (subTab: JobsSubTab) => void
+  applications?: JobApplication[]
+  isLoadingApplications?: boolean
+  applicationsError?: string | null
+  isGuestMode?: boolean
+  onTrackJob?: (job: JobOpportunity) => Promise<void> | void
+  onCreateApplication?: (input: JobApplicationInput) => Promise<void> | void
+  onUpdateApplication?: (
+    appId: string,
+    patch: Partial<JobApplicationInput>,
+  ) => Promise<void> | void
+  onDeleteApplication?: (appId: string) => Promise<void> | void
+  onGenerateCoverLetter?: (app: JobApplication) => void
   template?: ResumeTemplateId
   onTemplateChange?: (template: ResumeTemplateId) => void
 }
@@ -548,13 +568,34 @@ export function ResumeBuilderPane({
   onBroadenJobSearch,
   onFindMatchingJobs,
   onTailorJob,
+  jobsSubTab: controlledJobsSubTab,
+  onJobsSubTabChange,
+  applications = [],
+  isLoadingApplications = false,
+  applicationsError = null,
+  isGuestMode = false,
+  onTrackJob,
+  onCreateApplication,
+  onUpdateApplication,
+  onDeleteApplication,
+  onGenerateCoverLetter,
   template = 'classic',
   onTemplateChange,
 }: ResumeBuilderPaneProps) {
   const [internalActiveTab, setInternalActiveTab] = useState<BuilderTab>('page')
+  const [internalJobsSubTab, setInternalJobsSubTab] =
+    useState<JobsSubTab>('search')
   const [filtersOpen, setFiltersOpen] = useState(true)
   const activeTab = controlledActiveTab ?? internalActiveTab
+  const activeJobsSubTab = controlledJobsSubTab ?? internalJobsSubTab
   const activeTemplate: ResumeTemplateId = template
+
+  function setJobsSubTab(nextSubTab: JobsSubTab) {
+    if (controlledJobsSubTab === undefined) {
+      setInternalJobsSubTab(nextSubTab)
+    }
+    onJobsSubTabChange?.(nextSubTab)
+  }
 
   const activeFilterCount =
     jobFilters.companyTypes.length +
@@ -1487,9 +1528,66 @@ export function ResumeBuilderPane({
           role="tabpanel"
           aria-labelledby="tab-jobs"
           hidden={activeTab !== 'jobs'}
-          className="no-print cora-panel-in"
+          className="no-print cora-panel-in space-y-3.5"
         >
-          {!canExport ? (
+          {/* Studio Sub-Toggle: Search Jobs | My Applications */}
+          <div className="flex items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="Jobs view"
+              className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeJobsSubTab === 'search'}
+                onClick={() => setJobsSubTab('search')}
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none ${
+                  activeJobsSubTab === 'search'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                Search Jobs
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeJobsSubTab === 'applications'}
+                onClick={() => setJobsSubTab('applications')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none ${
+                  activeJobsSubTab === 'applications'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <span>My Applications</span>
+                <span
+                  className={`rounded px-1 py-0 text-[10px] font-semibold tabular-nums ${
+                    activeJobsSubTab === 'applications'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {applications.length}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {activeJobsSubTab === 'applications' ? (
+            <JobApplicationTracker
+              applications={applications}
+              isLoading={isLoadingApplications}
+              error={applicationsError}
+              isGuestMode={isGuestMode}
+              onCreateApplication={onCreateApplication ?? (() => undefined)}
+              onUpdateApplication={onUpdateApplication ?? (() => undefined)}
+              onDeleteApplication={onDeleteApplication ?? (() => undefined)}
+              onGenerateCoverLetter={onGenerateCoverLetter ?? (() => undefined)}
+              onSwitchToSearchJobs={() => setJobsSubTab('search')}
+            />
+          ) : !canExport ? (
             <div className="flex min-h-[320px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-white px-6 py-12 text-center shadow-[0_1px_3px_rgba(15,23,42,0.03)]">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-500">
                 <Briefcase className="size-4" aria-hidden="true" />
@@ -1941,19 +2039,57 @@ export function ResumeBuilderPane({
                             )}
                           </div>
 
-                          {onTailorJob && (
-                            <button
-                              type="button"
-                              onClick={() => onTailorJob(job)}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
-                            >
-                              <Sparkles
-                                className="size-3 text-indigo-500"
-                                aria-hidden="true"
-                              />
-                              <span>Tailor Resume</span>
-                            </button>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {onTrackJob &&
+                              (() => {
+                                const tracked = isJobTracked(applications, job)
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={tracked}
+                                    onClick={() => {
+                                      if (!tracked) void onTrackJob(job)
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none ${
+                                      tracked
+                                        ? 'cursor-default border-emerald-200 bg-emerald-50 text-emerald-700'
+                                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {tracked ? (
+                                      <>
+                                        <Check
+                                          className="size-3 text-emerald-600"
+                                          aria-hidden="true"
+                                        />
+                                        <span>Tracked</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Plus
+                                          className="size-3 text-slate-500"
+                                          aria-hidden="true"
+                                        />
+                                        <span>Track</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )
+                              })()}
+                            {onTailorJob && (
+                              <button
+                                type="button"
+                                onClick={() => onTailorJob(job)}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-[color,background-color,border-color,transform] duration-100 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                              >
+                                <Sparkles
+                                  className="size-3 text-indigo-500"
+                                  aria-hidden="true"
+                                />
+                                <span>Tailor Resume</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </article>
                     )

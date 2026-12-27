@@ -91,3 +91,52 @@ async def get_optional_user(
             detail="Invalid or expired authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+async def require_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+) -> tuple[str, str]:
+    """Require a valid Supabase Bearer JWT and return (user_id, access_token)."""
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    supabase_url = _get_supabase_url()
+    if supabase_url is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase authentication is not configured.",
+        )
+
+    if credentials.scheme.lower() != "bearer" or not credentials.credentials.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authorization header.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = credentials.credentials.strip()
+    try:
+        claims = await asyncio.to_thread(_verify_supabase_jwt_sync, token, supabase_url)
+    except (jwt.PyJWTError, jwt.PyJWKClientError) as exc:
+        logger.warning(
+            "Rejected invalid or expired Supabase JWT",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    user_id = str(claims.get("sub") or "").strip()
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated token is missing user identity.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user_id, token

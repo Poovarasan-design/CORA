@@ -22,6 +22,17 @@ import {
   ResumeBuilderPane,
 } from './components/ResumeBuilderPane'
 import { computeAtsScore } from './lib/atsScore'
+import {
+  apiCreateApplication,
+  apiDeleteApplication,
+  apiListApplications,
+  apiUpdateApplication,
+  createLocalApplication,
+  isJobTracked,
+  isSafeHttpUrl,
+  readStoredApplications,
+  writeStoredApplications,
+} from './lib/jobApplications'
 import { supabase } from './lib/supabase'
 import {
   buildExportBaseName,
@@ -40,8 +51,11 @@ import type {
   CareerRoadmapData,
   ChatMessage,
   CompanyPlaybookId,
+  JobApplication,
+  JobApplicationInput,
   JobOpportunity,
   JobSearchFilters,
+  JobsSubTab,
   PortfolioDesignStyle,
   PortfolioDetailsInput,
   PortfolioFile,
@@ -128,6 +142,7 @@ const CHAT_HISTORY_STORAGE_KEY = 'cora.chat_history.v1'
 const LIBRARY_ITEMS_STORAGE_KEY = 'cora.library_items.v1'
 const CAREER_ROADMAPS_STORAGE_KEY = 'cora.career_roadmaps.v1'
 const PORTFOLIO_FILES_STORAGE_KEY = 'cora.portfolio_files.v1'
+const PORTFOLIO_MESSAGES_STORAGE_KEY = 'cora.portfolio_messages.v1'
 const TEMPLATE_STORAGE_KEY = 'cora.resume_template.v1'
 
 interface CareerRoadmapRecord {
@@ -652,6 +667,10 @@ export function App() {
     string | null
   >(null)
   const [jobsError, setJobsError] = useState<string | null>(null)
+  const [jobsSubTab, setJobsSubTab] = useState<JobsSubTab>('search')
+  const [jobApplications, setJobApplications] = useState<JobApplication[]>([])
+  const [isLoadingApplications, setIsLoadingApplications] = useState(false)
+  const [applicationsError, setApplicationsError] = useState<string | null>(null)
   const [jobLocation, setJobLocation] = useState('')
   const [jobFilters, setJobFilters] =
     useState<JobSearchFilters>(DEFAULT_JOB_FILTERS)
@@ -664,8 +683,12 @@ export function App() {
   const [portfolioFiles, setPortfolioFiles] = useState<PortfolioFile[]>(() =>
     readStorageArray<PortfolioFile>(PORTFOLIO_FILES_STORAGE_KEY),
   )
-  const [portfolioMessages, setPortfolioMessages] = useState<ChatMessage[]>([])
+  const [portfolioMessages, setPortfolioMessages] = useState<ChatMessage[]>(() =>
+    readStorageArray<ChatMessage>(PORTFOLIO_MESSAGES_STORAGE_KEY),
+  )
   const [portfolioDraftInput, setPortfolioDraftInput] = useState('')
+  const [portfolioCustomDesignPrompt, setPortfolioCustomDesignPrompt] =
+    useState('')
   const [isGeneratingPortfolio, setIsGeneratingPortfolio] = useState(false)
   const [portfolioError, setPortfolioError] = useState<string | null>(null)
   const [portfolioDesignStyle, setPortfolioDesignStyle] =
@@ -835,6 +858,11 @@ export function App() {
   }, [portfolioFiles])
 
   useEffect(() => {
+    if (typeof window === 'undefined') return
+    writeStorageArray(PORTFOLIO_MESSAGES_STORAGE_KEY, portfolioMessages)
+  }, [portfolioMessages])
+
+  useEffect(() => {
     if (!supabase) return
     const client = supabase
     let cancelled = false
@@ -905,9 +933,13 @@ export function App() {
         setPortfolioFiles([])
         setPortfolioMessages([])
         setPortfolioDraftInput('')
+        setPortfolioCustomDesignPrompt('')
         setPortfolioError(null)
         setPortfolioDesignStyle('grand_animated')
         setPortfolioManualResume(null)
+        setJobsSubTab('search')
+        setJobApplications([])
+        setApplicationsError(null)
       }
 
       setAuthInitialized(true)
@@ -1611,6 +1643,7 @@ export function App() {
       setExactSearchedLocation(data.exact_location ?? null)
       setHasSearchedJobs(true)
       setActiveTab('jobs')
+      setJobsSubTab('search')
     } catch {
       setJobsError(
         `Unable to reach backend at ${API_BASE_URL} to research jobs.`,
@@ -1638,6 +1671,184 @@ export function App() {
     setJobLocation('')
     setJobFilters(nextFilters)
     void handleResearchJobs({ location: '', filters: nextFilters })
+  }
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadApplications() {
+      setApplicationsError(null)
+      if (authUser && supabase) {
+        setIsLoadingApplications(true)
+        try {
+          const authHeaders = await getAuthHeaders()
+          const rows = await apiListApplications(API_BASE_URL, authHeaders)
+          if (!cancelled) {
+            setJobApplications(rows)
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setApplicationsError(
+              err instanceof Error
+                ? err.message
+                : 'Unable to load job applications.',
+            )
+          }
+        } finally {
+          if (!cancelled) {
+            setIsLoadingApplications(false)
+          }
+        }
+        return
+      }
+      if (!cancelled) {
+        setIsLoadingApplications(false)
+        setJobApplications(readStoredApplications())
+      }
+    }
+    if (authInitialized) {
+      void loadApplications()
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [authInitialized, authUser])
+
+  function handleOpenJobTracker() {
+    setActiveTab('jobs')
+    setJobsSubTab('applications')
+    setMobileView('resume')
+  }
+
+  async function handleCreateApplication(input: JobApplicationInput) {
+    setApplicationsError(null)
+    if (authUser && supabase) {
+      try {
+        const authHeaders = await getAuthHeaders()
+        const created = await apiCreateApplication(
+          API_BASE_URL,
+          authHeaders,
+          input,
+        )
+        setJobApplications((prev) => [created, ...prev])
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to save application.'
+        setApplicationsError(msg)
+        throw err
+      }
+      return
+    }
+    const local = createLocalApplication(input)
+    setJobApplications((prev) => {
+      const next = [local, ...prev]
+      writeStoredApplications(next)
+      return next
+    })
+  }
+
+  async function handleUpdateApplication(
+    appId: string,
+    patch: Partial<JobApplicationInput>,
+  ) {
+    setApplicationsError(null)
+    if (authUser && supabase) {
+      try {
+        const authHeaders = await getAuthHeaders()
+        const updated = await apiUpdateApplication(
+          API_BASE_URL,
+          authHeaders,
+          appId,
+          patch,
+        )
+        setJobApplications((prev) =>
+          prev.map((item) => (item.id === appId ? updated : item)),
+        )
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to update application.'
+        setApplicationsError(msg)
+        throw err
+      }
+      return
+    }
+    setJobApplications((prev) => {
+      const nowIso = new Date().toISOString()
+      const next = prev.map((item) => {
+        if (item.id !== appId) return item
+        return {
+          ...item,
+          ...(patch.company !== undefined ? { company: patch.company.trim() } : {}),
+          ...(patch.role !== undefined ? { role: patch.role.trim() } : {}),
+          ...(patch.location !== undefined ? { location: patch.location.trim() } : {}),
+          ...(patch.job_url !== undefined ? { job_url: patch.job_url.trim() } : {}),
+          ...(patch.status !== undefined ? { status: patch.status } : {}),
+          ...(patch.applied_date !== undefined
+            ? { applied_date: patch.applied_date?.trim() || null }
+            : {}),
+          ...(patch.salary !== undefined ? { salary: patch.salary.trim() } : {}),
+          ...(patch.notes !== undefined ? { notes: patch.notes.trim() } : {}),
+          updated_at: nowIso,
+        }
+      })
+      writeStoredApplications(next)
+      return next
+    })
+  }
+
+  async function handleDeleteApplication(appId: string) {
+    setApplicationsError(null)
+    if (authUser && supabase) {
+      try {
+        const authHeaders = await getAuthHeaders()
+        await apiDeleteApplication(API_BASE_URL, authHeaders, appId)
+        setJobApplications((prev) => prev.filter((item) => item.id !== appId))
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to delete application.'
+        setApplicationsError(msg)
+      }
+      return
+    }
+    setJobApplications((prev) => {
+      const next = prev.filter((item) => item.id !== appId)
+      writeStoredApplications(next)
+      return next
+    })
+  }
+
+  async function handleTrackJob(job: JobOpportunity) {
+    if (isJobTracked(jobApplications, job)) return
+    const safeUrl = isSafeHttpUrl(job.apply_url) ? job.apply_url : ''
+    try {
+      await handleCreateApplication({
+        company: job.company,
+        role: job.title,
+        location: job.location,
+        job_url: safeUrl,
+        status: 'Saved',
+      })
+    } catch {
+      // Error surfaced via applicationsError alert banner
+    }
+  }
+
+  function handleGenerateCoverLetterForApplication(app: JobApplication) {
+    const contextLines = [
+      `Write a tailored cover letter for the ${app.role} role at ${app.company}.`,
+    ]
+    const details: string[] = []
+    if (app.location) details.push(`Location: ${app.location}`)
+    if (app.salary) details.push(`Compensation: ${app.salary}`)
+    if (app.job_url && isSafeHttpUrl(app.job_url)) {
+      details.push(`Job URL: ${app.job_url}`)
+    }
+    if (details.length > 0) contextLines.push(details.join(' | '))
+    if (app.notes) contextLines.push(`Notes: ${app.notes}`)
+    contextLines.push('Paste the full job description here if you have it.')
+
+    setActiveTool('cover_letter')
+    setDraftInput(contextLines.join('\n'))
+    setMobileView('chat')
   }
 
   function handleTailorJob(job: JobOpportunity) {
@@ -1689,9 +1900,13 @@ export function App() {
     setPortfolioFiles([])
     setPortfolioMessages([])
     setPortfolioDraftInput('')
+    setPortfolioCustomDesignPrompt('')
     setPortfolioError(null)
     setPortfolioDesignStyle('grand_animated')
     setPortfolioManualResume(null)
+    setJobsSubTab('search')
+    setJobApplications(readStoredApplications())
+    setApplicationsError(null)
     resetWorkspaceState()
     setMenuOpen(false)
     setLibraryOpen(false)
@@ -1755,6 +1970,9 @@ export function App() {
       !options?.imagePayload &&
       isPortfolioIntent(effectiveContent)
     ) {
+      if (options?.baseMessages) {
+        setMessages(options.baseMessages)
+      }
       const inferredStyle = inferPortfolioDesignStyle(effectiveContent)
       const effectiveStyle = inferredStyle ?? portfolioDesignStyle
       if (inferredStyle) {
@@ -2068,6 +2286,7 @@ export function App() {
         setExactSearchedLocation(returnedLocation || sentJobLocation || null)
         setHasSearchedJobs(true)
         setActiveTab('jobs')
+        setJobsSubTab('search')
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
@@ -2643,8 +2862,10 @@ export function App() {
     overrideInstructions?: string,
     options?: {
       forceFresh?: boolean
+      baseMessages?: ChatMessage[]
       resumeOverride?: Record<string, unknown>
       designStyleOverride?: PortfolioDesignStyle
+      customDesignPrompt?: string
       userLabel?: string
     },
   ) {
@@ -2653,14 +2874,28 @@ export function App() {
       options?.designStyleOverride ?? portfolioDesignStyle
     const selectedStyleLabel =
       PORTFOLIO_DESIGN_STYLES.find((s) => s.id === selectedStyle)?.label ??
-      'Minimal Clean'
+      'Grand Animated'
     const isFromToolbar =
       overrideInstructions === undefined &&
       Boolean(options?.forceFresh) &&
-      !options?.userLabel
+      !options?.userLabel &&
+      options?.customDesignPrompt === undefined
     const rawInstructions = isFromToolbar
       ? ''
       : (overrideInstructions ?? portfolioDraftInput).trim()
+    const explicitCustomPrompt = options?.customDesignPrompt?.trim()
+    if (options?.customDesignPrompt !== undefined) {
+      setPortfolioCustomDesignPrompt(explicitCustomPrompt ?? '')
+    }
+    const isIterativeEdit = !options?.forceFresh && portfolioFiles.length > 0
+    const payloadCustomDesignPrompt =
+      explicitCustomPrompt !== undefined
+        ? explicitCustomPrompt || undefined
+        : isFromToolbar
+          ? portfolioCustomDesignPrompt || undefined
+          : !isIterativeEdit && rawInstructions
+            ? rawInstructions
+            : undefined
     const userBubbleText = options?.userLabel
       ? options.userLabel
       : isFromToolbar
@@ -2668,6 +2903,7 @@ export function App() {
           ? `Regenerate portfolio (${selectedStyleLabel}).`
           : `Generate my portfolio website (${selectedStyleLabel}).`
         : rawInstructions ||
+          explicitCustomPrompt ||
           `Generate my portfolio website (${selectedStyleLabel}).`
 
     const resumePayload =
@@ -2683,7 +2919,10 @@ export function App() {
       content: userBubbleText,
     }
 
-    setPortfolioMessages((prev) => [...prev, userMsg])
+    setPortfolioMessages((prev) => [
+      ...(options?.baseMessages ?? prev),
+      userMsg,
+    ])
     if (
       overrideInstructions === undefined &&
       !isFromToolbar &&
@@ -2705,6 +2944,7 @@ export function App() {
           body: JSON.stringify({
             resume_json: resumePayload,
             design_style: selectedStyle,
+            custom_design_prompt: payloadCustomDesignPrompt,
             instructions: rawInstructions || undefined,
             existing_files: options?.forceFresh ? [] : portfolioFiles,
           }),
@@ -2946,6 +3186,22 @@ export function App() {
                 onSendMessage={(overrideText) =>
                   void handleGeneratePortfolio(overrideText)
                 }
+                onEditMessage={(messageId, nextContent) => {
+                  if (isGeneratingPortfolio) return
+                  const trimmed = nextContent.trim()
+                  if (!trimmed) return
+                  const targetIndex = portfolioMessages.findIndex(
+                    (msg) => msg.id === messageId,
+                  )
+                  if (targetIndex === -1) return
+                  const targetMsg = portfolioMessages[targetIndex]
+                  if (targetMsg.role !== 'user') return
+                  const truncatedBase = portfolioMessages.slice(0, targetIndex)
+                  void handleGeneratePortfolio(trimmed, {
+                    baseMessages: truncatedBase,
+                    forceFresh: targetIndex === 0,
+                  })
+                }}
                 onAttachPdf={handleAttachPdf}
                 onRemovePdf={() => setAttachedFileName(null)}
                 onPasteResumeText={handlePasteResumeText}
@@ -2956,7 +3212,12 @@ export function App() {
                     designStyle={portfolioDesignStyle}
                     isGenerating={isGeneratingPortfolio}
                     onChangeDesignStyle={setPortfolioDesignStyle}
-                    onUseResume={() => {
+                    onUseResume={(customPrompt) => {
+                      const trimmedPrompt = customPrompt?.trim() ?? ''
+                      const presetLabel =
+                        PORTFOLIO_DESIGN_STYLES.find(
+                          (s) => s.id === portfolioDesignStyle,
+                        )?.label ?? 'Grand Animated'
                       setPortfolioManualResume(null)
                       void handleGeneratePortfolio(undefined, {
                         forceFresh: true,
@@ -2965,12 +3226,20 @@ export function App() {
                           bullets: liveResumeData.bullets,
                         },
                         designStyleOverride: portfolioDesignStyle,
-                        userLabel:
-                          'Build a grand, flagship portfolio from my active resume.',
+                        customDesignPrompt: trimmedPrompt,
+                        userLabel: trimmedPrompt
+                          ? `Build my portfolio from my active resume: ${trimmedPrompt}`
+                          : `Build my portfolio (${presetLabel}) from my active resume.`,
                       })
                     }}
                     onSubmitDetails={(details) => {
                       const manualResume = buildResumeJsonFromDetails(details)
+                      const trimmedPrompt =
+                        details.customDesignPrompt?.trim() ?? ''
+                      const presetLabel =
+                        PORTFOLIO_DESIGN_STYLES.find(
+                          (s) => s.id === portfolioDesignStyle,
+                        )?.label ?? 'Grand Animated'
                       setPortfolioManualResume(manualResume)
                       const who = details.name.trim()
                         ? ` for ${details.name.trim()}`
@@ -2979,7 +3248,10 @@ export function App() {
                         forceFresh: true,
                         resumeOverride: manualResume,
                         designStyleOverride: portfolioDesignStyle,
-                        userLabel: `Build a grand, flagship portfolio${who} using my entered details.`,
+                        customDesignPrompt: trimmedPrompt,
+                        userLabel: trimmedPrompt
+                          ? `Build portfolio${who}: ${trimmedPrompt}`
+                          : `Build portfolio${who} (${presetLabel}) using my entered details.`,
                       })
                     }}
                   />
@@ -3028,6 +3300,7 @@ export function App() {
               onOpenMenu={() => setMenuOpen(true)}
               onChangeDraft={setDraftInput}
               onChangeActiveTool={setActiveTool}
+              onOpenJobTracker={handleOpenJobTracker}
               onToggleRoadmapTask={handleToggleRoadmapTask}
               onSendMessage={handleSendMessage}
               onEditMessage={handleEditMessage}
@@ -3073,6 +3346,17 @@ export function App() {
               onBroadenJobSearch={handleBroadenJobSearch}
               onFindMatchingJobs={() => void handleResearchJobs()}
               onTailorJob={handleTailorJob}
+              jobsSubTab={jobsSubTab}
+              onJobsSubTabChange={setJobsSubTab}
+              applications={jobApplications}
+              isLoadingApplications={isLoadingApplications}
+              applicationsError={applicationsError}
+              isGuestMode={!authUser}
+              onTrackJob={handleTrackJob}
+              onCreateApplication={handleCreateApplication}
+              onUpdateApplication={handleUpdateApplication}
+              onDeleteApplication={handleDeleteApplication}
+              onGenerateCoverLetter={handleGenerateCoverLetterForApplication}
               template={template}
               onTemplateChange={handleTemplateChange}
             />

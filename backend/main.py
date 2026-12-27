@@ -47,7 +47,17 @@ from graph.workflow import (  # noqa: E402
     synthesize_node,
     template_node,
 )
-from services.auth import get_optional_user  # noqa: E402
+from services.applications import (  # noqa: E402
+    ApplicationStoreError,
+    JobApplicationCreate,
+    JobApplicationRecord,
+    JobApplicationUpdate,
+    create_application,
+    delete_application,
+    list_applications,
+    update_application,
+)
+from services.auth import get_optional_user, require_user  # noqa: E402
 from services.cache import get_cached_json, set_cached_json  # noqa: E402
 from services.career_roadmap import CareerRoadmapResponse  # noqa: E402
 from services.job_researcher import (  # noqa: E402
@@ -257,6 +267,7 @@ class PortfolioGenerateRequest(BaseModel):
 
     resume_json: dict[str, Any] = Field(default_factory=dict)
     instructions: Optional[str] = Field(default=None, max_length=2000)
+    custom_design_prompt: Optional[str] = Field(default=None, max_length=2000)
     existing_files: list[PortfolioFile] = Field(default_factory=list)
     design_style: Optional[str] = Field(default=None, max_length=64)
 
@@ -850,6 +861,7 @@ async def generate_portfolio_files_endpoint(
         return await generate_portfolio_files(
             resume_json=payload.resume_json,
             instructions=payload.instructions,
+            custom_design_prompt=payload.custom_design_prompt,
             existing_files=payload.existing_files,
             design_style=payload.design_style,
         )
@@ -865,3 +877,93 @@ async def generate_portfolio_files_endpoint(
             status_code=500,
             detail="Unable to generate portfolio files right now.",
         ) from exc
+
+
+@app.get(
+    "/api/applications",
+    response_model=list[JobApplicationRecord],
+    tags=["Applications"],
+)
+@limiter.limit("60/minute")
+async def list_applications_endpoint(
+    request: Request,
+    auth: tuple[str, str] = Depends(require_user),
+) -> list[JobApplicationRecord]:
+    """Fetch all job applications for the authenticated user, ordered by created_at desc."""
+    user_id, access_token = auth
+    try:
+        return await list_applications(user_id=user_id, access_token=access_token)
+    except ApplicationStoreError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/applications",
+    response_model=JobApplicationRecord,
+    status_code=201,
+    tags=["Applications"],
+)
+@limiter.limit("30/minute")
+async def create_application_endpoint(
+    payload: JobApplicationCreate,
+    request: Request,
+    auth: tuple[str, str] = Depends(require_user),
+) -> JobApplicationRecord:
+    """Create a new job application scoped strictly to the authenticated user."""
+    user_id, access_token = auth
+    try:
+        return await create_application(
+            user_id=user_id,
+            access_token=access_token,
+            payload=payload,
+        )
+    except ApplicationStoreError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.patch(
+    "/api/applications/{app_id}",
+    response_model=JobApplicationRecord,
+    tags=["Applications"],
+)
+@limiter.limit("60/minute")
+async def update_application_endpoint(
+    app_id: str,
+    payload: JobApplicationUpdate,
+    request: Request,
+    auth: tuple[str, str] = Depends(require_user),
+) -> JobApplicationRecord:
+    """Update status, notes, applied_date, salary, or details for a user-owned application."""
+    user_id, access_token = auth
+    try:
+        return await update_application(
+            user_id=user_id,
+            access_token=access_token,
+            app_id=app_id,
+            payload=payload,
+        )
+    except ApplicationStoreError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.delete(
+    "/api/applications/{app_id}",
+    tags=["Applications"],
+)
+@limiter.limit("30/minute")
+async def delete_application_endpoint(
+    app_id: str,
+    request: Request,
+    auth: tuple[str, str] = Depends(require_user),
+) -> dict[str, str]:
+    """Delete a job application owned by the authenticated user."""
+    user_id, access_token = auth
+    try:
+        await delete_application(
+            user_id=user_id,
+            access_token=access_token,
+            app_id=app_id,
+        )
+        return {"deleted": app_id}
+    except ApplicationStoreError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

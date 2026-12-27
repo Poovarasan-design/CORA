@@ -77,10 +77,10 @@ const TOOLKIT_ITEMS: readonly ToolkitItemConfig[] = [
   },
   {
     id: 'job_tracker',
-    label: 'Job Tracker',
+    label: 'Job Application Tracker',
     description: 'Track applications, stages & follow-ups',
     icon: Kanban,
-    active: false,
+    active: true,
   },
 ]
 
@@ -555,6 +555,7 @@ interface CoPilotPaneProps {
   onOpenMenu: () => void
   onChangeDraft: (value: string) => void
   onChangeActiveTool?: (tool: ToolkitToolId | null) => void
+  onOpenJobTracker?: () => void
   onToggleRoadmapTask?: (
     roadmapId: string,
     taskId: string,
@@ -589,6 +590,7 @@ export function CoPilotPane({
   onOpenMenu,
   onChangeDraft,
   onChangeActiveTool,
+  onOpenJobTracker,
   onToggleRoadmapTask,
   onSendMessage,
   onEditMessage,
@@ -914,7 +916,7 @@ export function CoPilotPane({
   const activeToolMeta = activeTool ? TOOLKIT_ACTIVE_META[activeTool] : null
   const ActiveToolIcon = activeToolMeta?.icon ?? null
   const composerPlaceholder = isPortfolioMode
-    ? 'Ask for style or content edits...'
+    ? 'Describe your custom UI/UX (e.g., bento grid, sage green, sticky sidebar nav)...'
     : activeToolMeta
       ? activeToolMeta.placeholder
       : isCompactViewport
@@ -1268,7 +1270,7 @@ export function CoPilotPane({
                       <div className="max-w-[82%] rounded-2xl rounded-br-sm border border-slate-200/80 bg-slate-100/90 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-line text-slate-900">
                         {msg.content}
                       </div>
-                      <div className="flex items-center gap-1 opacity-70 transition-opacity duration-150 focus-within:opacity-100 motion-reduce:transition-none lg:opacity-0 lg:group-hover:opacity-100">
+                      <div className="flex items-center gap-1 opacity-55 transition-opacity duration-150 focus-within:opacity-100 hover:opacity-100 group-hover:opacity-100 motion-reduce:transition-none">
                         {canEdit && (
                           <button
                             type="button"
@@ -1413,7 +1415,10 @@ export function CoPilotPane({
               <div className="space-y-0.5">
                 {TOOLKIT_ITEMS.map((item) => {
                   const ItemIcon = item.icon
-                  const isSelected = item.active && activeTool === item.id
+                  const isSelected =
+                    item.active &&
+                    item.id !== 'job_tracker' &&
+                    activeTool === item.id
 
                   if (!item.active) {
                     return (
@@ -1438,6 +1443,34 @@ export function CoPilotPane({
                             </span>
                           </span>
                           <span className="mt-0.5 block text-[11px] leading-snug text-slate-400">
+                            {item.description}
+                          </span>
+                        </span>
+                      </button>
+                    )
+                  }
+
+                  if (item.id === 'job_tracker') {
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolkitMenuOpen(false)
+                          setPlusMenuOpen(false)
+                          onOpenJobTracker?.()
+                        }}
+                        className="flex w-full items-start gap-2.5 rounded-md border border-transparent px-2.5 py-2 text-left transition-colors duration-150 hover:border-slate-200 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-indigo-500/30 focus-visible:outline-none motion-reduce:transition-none"
+                      >
+                        <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600">
+                          <ItemIcon className="size-3.5" aria-hidden="true" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium text-slate-900">
+                            {item.label}
+                          </span>
+                          <span className="mt-0.5 block text-[11px] leading-snug text-slate-500">
                             {item.description}
                           </span>
                         </span>

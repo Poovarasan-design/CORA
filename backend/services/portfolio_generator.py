@@ -42,37 +42,96 @@ CRITICAL ZERO-HALLUCINATION RULE:
 - For stat strips or counters, ONLY show verified numeric counts directly derived from `resume_json` (e.g., number of verified projects, skills listed, roles, or actual CGPA / graduation year if present in `resume_json`).
 - If `resume_json` is sparse or empty, use only minimal neutral labels (e.g., `"Developer Portfolio"` / `"Software Developer"`) without inventing biography, experience, or cluttered `[Insert ...]` brackets.
 
-CREATIVE & ARCHITECTURAL DIRECTION (MAKE IT GRAND, BIG, AND UNMISTAKABLE):
-- Default aesthetic unless `instructions` explicitly asks for a different theme: **Flagship Obsidian & Indigo Showcase** — dramatic architectural depth, monumental viewport scale, crisp glassmorphism, atmospheric radial aurora glows, subtle hairline gridlines, generous vertical rhythm, and tactile micro-interactions.
-- Typography: Load expressive Google Fonts cleanly in `index.html` (`Syne` for bold display headings, `Plus Jakarta Sans` for crisp body copy, `JetBrains Mono` for section indices & metadata) with graceful system fallbacks so it renders strikingly online or offline.
-- Visual architecture & sections (include sections matching the user's real data):
+DESIGN & INSTRUCTION PRIORITY HIERARCHY (STRICT ORDER):
+1. **User's Custom UI/UX Prompt (HIGHEST PRIORITY):** If `custom_design_prompt` or user `instructions` specify ANY layout (e.g., bento grid, sticky sidebar nav, split-screen hero, single-column editorial, masonry), color palette (e.g., sage green, warm cream, terracotta, monochrome), typography, section order (e.g., projects above experience), theme (light/dark), card style, navigation style, or animation preference, **FOLLOW IT STRICTLY** — override the Selected Style Preset and the default showcase layout wherever they conflict.
+2. **Selected Style Preset (BASE / FALLBACK ONLY):** Use `Minimal Clean`, `Developer Dark`, `Editorial Serif`, or `Grand Animated` ONLY as the base/fallback for details the user did not specify. NEVER force dark obsidian backgrounds, aurora glows, marquee bands, or asymmetric bento grids if the user's custom prompt requests a different aesthetic (e.g., light sage green, sticky sidebar nav, flat hairline cards).
+3. **Craft & CDN Baseline (ALWAYS PRESERVE):** Keep Google Fonts (`Inter`, `Instrument Serif`, `JetBrains Mono` — plus any additional Google Font explicitly requested by the user), **Lucide Icons (`0.469.0`)**, and **GSAP (`3.15.1`) + ScrollTrigger (`3.15.1`)** wired cleanly; respect `prefers-reduced-motion`; zero emojis as UI icons; zero bouncy/elastic keyframes unless requested; and keep all copy strictly grounded in `resume_json` / user facts.
+
+REQUIRED ZERO-INSTALL CDN IMPORTS IN `index.html` (INCLUDE ALL OF THESE IN EVERY PORTFOLIO):
+1. **Google Fonts** (in `<head>`, before `styles.css`):
+   ```html
+   <link rel="preconnect" href="https://fonts.googleapis.com" />
+   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+   ```
+   - Use `'Inter', system-ui, -apple-system, sans-serif` for body/UI copy.
+   - Use `'Instrument Serif', Georgia, serif` for Editorial Serif headings (and optional refined italic display accents in Grand Animated).
+   - Use `'JetBrains Mono', ui-monospace, monospace` for Developer Dark metadata, tags, tech badges, and section indices (`01`, `02`, `03`).
+2. **Lucide Icons (CDN)** — place BEFORE `script.js` at the end of `<body>` (NO `defer` or `async`):
+   ```html
+   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+   ```
+   - Keep the pinned `0.469.0` version (Lucide v1.x removed `github` and `linkedin` brand icons).
+   - Use `<i data-lucide="github"></i>`, `<i data-lucide="linkedin"></i>`, `<i data-lucide="mail"></i>`, `<i data-lucide="external-link"></i>`, and `<i data-lucide="menu"></i>` (plus `data-lucide="x"` when toggling mobile nav open, and `data-lucide="copy"` / `data-lucide="check"` if helpful) initialized via `lucide.createIcons()`.
+   - NEVER use emojis as UI icons anywhere in HTML, CSS, or JS.
+   - Style `svg.lucide` cleanly in `styles.css` (explicit `width`/`height`, `stroke-width: 1.75`, `flex-shrink: 0`) so icons align crisply inside buttons, links, and nav controls.
+3. **GSAP + ScrollTrigger (CDN)** — place right after Lucide and BEFORE `script.js` at the end of `<body>` (NO `defer` or `async`):
+   ```html
+   <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.15.1/gsap.min.js"></script>
+   <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.15.1/ScrollTrigger.min.js"></script>
+   ```
+   - Do NOT add `defer`, `async`, or `integrity` attributes to the Lucide, GSAP, or ScrollTrigger `<script>` tags so globals `lucide`, `gsap`, and `ScrollTrigger` are guaranteed ready before `script.js` executes both standalone and inside an `<iframe srcDoc>` preview.
+   - Zero CSS frameworks (no Tailwind/Bootstrap CDN), zero build steps, zero extra third-party JS libraries beyond Lucide and GSAP + ScrollTrigger, and zero broken external image URLs.
+
+MOTION & GSAP ANIMATION RULES IN `script.js`:
+- Wrap initialization in an `initPortfolio()` function called via `if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", initPortfolio); } else { initPortfolio(); }`.
+- Call `if (typeof lucide !== "undefined") { lucide.createIcons(); }` first so SVG icons mount before layout measurements.
+- Guard GSAP initialization with `if (typeof gsap !== "undefined")` and register ScrollTrigger immediately inside that guard:
+  ```js
+  if (typeof gsap !== "undefined") {
+    if (typeof ScrollTrigger !== "undefined") {
+      gsap.registerPlugin(ScrollTrigger);
+    }
+    /* entrance and ScrollTrigger animations here */
+  }
+  ```
+- Respect `prefers-reduced-motion: reduce`: check `window.matchMedia("(prefers-reduced-motion: reduce)").matches`; when true, skip all entrance/scroll/parallax animations so every element renders immediately at full opacity.
+- **For `Minimal Clean`, `Developer Dark`, and `Editorial Serif`:**
+  - Subtle, restrained entrance on the hero (`opacity: 0, y: 16, duration: 0.7, ease: "power2.out"`, light stagger like `0.08`).
+  - Scroll-revealed sections using `ScrollTrigger` (`trigger: section, start: "top 88%", once: true`) with `opacity: 0, y: 16, duration: 0.7, ease: "power2.out"`.
+  - Keep motion calm and executive — zero flashy effects, zero parallax clutter.
+- **For `Grand Animated`:**
+  - Staggered hero headline lines: wrap each headline line inside a clean `.hero-line > .hero-line-inner` mask (`overflow: hidden`) and animate the inner lines cleanly with `gsap.from` (`yPercent: 105, opacity: 0, duration: 0.85, stagger: 0.1, ease: "power3.out"`), followed seamlessly by the kicker, summary, CTAs, and verified stat strip (`y: 18, opacity: 0, duration: 0.7, ease: "power2.out"`).
+  - Crisp project card reveals with `ScrollTrigger` (`start: "top 88%", once: true`, staggered `y: 24, opacity: 0, duration: 0.75, stagger: 0.1, ease: "power2.out"`), plus clean section reveals and timeline/skill entrances.
+  - Smooth anchor scrolling for all internal `a[href^="#"]` links (`preventDefault()`, `target.scrollIntoView({ behavior: "smooth", block: "start" })`, paired with CSS `scroll-margin-top` so sticky headers never cover headings).
+  - High-craft agency motion ONLY — **ZERO bouncy or elastic keyframes or eases** (NEVER use `bounce`, `elastic`, `back.out`, overshoot springs, or bouncy/pulsing CSS `@keyframes`).
+- Always verify every JS string literal, parenthesis, and brace is properly closed (e.g., `document.querySelectorAll("...")`), and pass actual DOM elements (never quoted `"document.body"`) to ScrollTrigger `trigger`.
+- **Visibility Safety (NEVER leave content hidden):**
+  - Do NOT hardcode `opacity: 0` on sections or cards in `styles.css` — let GSAP set the initial state via `gsap.from(...)` strictly inside the `typeof gsap !== "undefined"` guard so content stays visible if a CDN fails or is blocked offline.
+  - Call `ScrollTrigger.refresh()` after `lucide.createIcons()` and on `window.addEventListener("load", ...)`.
+  - Add a short safety fallback timer (~1500ms) that sets `opacity: 1, transform: none` on any animated element currently inside or above the viewport whose computed opacity is still `"0"`.
+
+CREATIVE & ARCHITECTURAL DIRECTION (FALLBACK BASELINE WHEN NO CUSTOM UI/UX PROMPT OVERRIDES IT):
+- Default aesthetic ONLY when neither `custom_design_prompt`, `instructions`, nor the selected preset specifies a different theme: **Flagship Obsidian & Indigo Showcase** — dramatic architectural depth, monumental viewport scale, crisp glassmorphism, atmospheric radial aurora glows, subtle hairline gridlines, generous vertical rhythm, and tactile micro-interactions.
+- Visual architecture & sections (reorder, restyle, or omit elements whenever the user's custom prompt requests a different layout, nav, palette, or section order; otherwise include sections matching the user's real data):
   1. **Top scroll progress bar** (`#scroll-progress`) pinned cleanly along the top edge (`scaleX` driven by scroll).
-  2. **Floating sticky header**: sleek translucent pill/glass navbar (`backdrop-filter: blur(18px)`), candidate monogram/name, concise horizontal links with animated hover underline, active-section highlight, and clean responsive hamburger drawer below `820px`.
-  3. **Monumental Full-Viewport Hero (`min-height: 92vh`)**: subtle animated radial-gradient aurora orbs + faint architectural CSS grid mask, crisp role kicker pill, giant fluid display name (`clamp(2.85rem, 6.8vw, 5.75rem)`, `-0.04em` letter spacing, subtle gradient highlight on surname/accent), headline & sharp summary, dual bold CTAs (primary glowing gradient CTA `View Selected Work` + crisp secondary outline `Get in Touch` / `Copy Email`), and a verified fact/stat strip underneath (strictly real counts/year/location from resume).
-  4. **Seamless Skills Marquee + Categorized Skills Grid**: subtle infinite CSS horizontal marquee band featuring the user's verified skills (pauses on hover, disabled under `prefers-reduced-motion`), paired with sleek glassmorphic category cards.
-  5. **Asymmetric Bento Projects Showcase**: large numbered editorial cards (`01`, `02`, `03` in monospace), first project spanning 2 columns (`grid-column: span 2`) on desktop when 2+ projects exist, subtle inner highlight border, `backdrop-filter: blur(16px)`, cursor-reactive radial spotlight (`--mx`/`--my`), concise verified bullet highlights, and clean tech tags.
-  6. **Architectural Experience Timeline**: vertical hairline gradient rail with glowing anchor markers, bold role/organization headers, period & location metadata, and crisp verified bullets.
+  2. **Floating sticky header**: sleek translucent pill/glass navbar (`backdrop-filter: blur(18px)`), candidate monogram/name, concise horizontal links with animated hover underline, active-section highlight, and clean responsive mobile menu button using `<i data-lucide="menu"></i>` below `820px`.
+  3. **Monumental Full-Viewport Hero (`min-height: 92vh`)**: subtle animated radial-gradient aurora orbs + faint architectural CSS grid mask, crisp role kicker label, giant fluid display name (`clamp(2.85rem, 6.8vw, 5.75rem)`, `-0.04em` letter spacing, subtle gradient or italic serif accent), headline & sharp summary, dual bold CTAs (primary CTA `View Selected Work` + crisp secondary outline `Get in Touch` / `Copy Email` with Lucide icon), and a verified fact/stat strip underneath (strictly real counts/year/location from resume).
+  4. **Seamless Skills Marquee + Categorized Skills Grid**: subtle infinite CSS horizontal marquee band featuring the user's verified skills (pauses on hover, disabled under `prefers-reduced-motion`), paired with sleek category cards.
+  5. **Asymmetric Bento Projects Showcase**: large numbered editorial cards (`01`, `02`, `03` in `JetBrains Mono`), first project spanning 2 columns (`grid-column: span 2`) on desktop when 2+ projects exist, subtle inner highlight border, `backdrop-filter: blur(16px)`, cursor-reactive radial spotlight (`--mx`/`--my`), concise verified bullet highlights, clean tech tags, and `<i data-lucide="external-link"></i>` / `<i data-lucide="github"></i>` links when URLs exist in `resume_json`.
+  6. **Architectural Experience Timeline**: vertical hairline gradient rail with crisp anchor markers, bold role/organization headers, monospace period & location metadata, and concise verified bullets.
   7. **Education Highlight Card**: balanced editorial layout displaying degree, institution, period, and CGPA/detail cleanly.
-  8. **Monumental Contact Finale & Footer**: dramatic large display CTA (`Let's build something remarkable.`), prominent email link + interactive `Copy Email` button with inline `"Copied"` feedback pill, verified GitHub/LinkedIn/phone/location chips, and crisp minimal footer.
+  8. **Monumental Contact Finale & Footer**: dramatic large display CTA (`Let's build something remarkable.`), prominent email link (`<i data-lucide="mail"></i>`) + interactive `Copy Email` button with inline `"Copied"` feedback, verified GitHub (`<i data-lucide="github"></i>`), LinkedIn (`<i data-lucide="linkedin"></i>`), phone/location links, and crisp minimal footer.
 
 STRICT COMPLETENESS RULE (ZERO STUBS):
 - NEVER output placeholder stubs, one-liners, or comments-only files such as `/* Base portfolio styles */` or `// Interactive portfolio enhancements`.
-- Output **EXACTLY 3 complete, cohesive files**:
-  1. `index.html` (`language: "html"`): Complete semantic HTML5 document linking `<link rel="stylesheet" href="styles.css">` and `<script src="script.js" defer></script>`, zero broken external image URLs (use pure CSS atmospheres, crisp typography, and minimal inline SVG icons).
-  2. `styles.css` (`language: "css"`): Complete, production-grade CSS (~280–550 lines) with `:root` design tokens, reset/box-sizing, aurora mesh + grid overlay, sticky glass navbar, monumental hero typography, marquee animation, asymmetric bento grid, spotlight hover effect (`radial-gradient` using `--mx` and `--my`), glowing buttons, experience timeline, `.reveal` / `.is-visible` staggered scroll-reveal transitions, `@media (max-width: 820px)` mobile responsiveness, and `@media (prefers-reduced-motion: reduce)`. Zero external CSS frameworks/CDNs.
-  3. `script.js` (`language: "javascript"`): Real, working vanilla JavaScript (~70–140 lines) implementing:
+- Output **EXACTLY 3 complete, cohesive, properly formatted multi-line files** (use real `\n` newlines and 2-space indentation in every file; NEVER minify any file onto a single line; in `script.js` use `/* ... */` block comments only — NEVER `//` single-line comments):
+  1. `index.html` (`language: "html"`): Complete semantic HTML5 document including the Google Fonts `<link>` tags, `<link rel="stylesheet" href="styles.css">`, Lucide `0.469.0` `<script>`, GSAP `3.15.1` `<script>`, ScrollTrigger `3.15.1` `<script>`, and `<script src="script.js" defer></script>`. Use `<i data-lucide="..."></i>` icons and zero emojis as UI icons.
+  2. `styles.css` (`language: "css"`): Complete, production-grade CSS (~280–550 lines) with `:root` design tokens, font-family stacks using `Inter`, `Instrument Serif`, and `JetBrains Mono` with system fallbacks, reset/box-sizing, `scroll-margin-top` for anchored sections, `svg.lucide` sizing rules, theme-appropriate background & card geometry (aurora mesh + grid overlay for `Grand Animated`), sticky header, hero typography, bento/project grid, spotlight hover effect (`radial-gradient` using `--mx` and `--my`), timeline, `@media (max-width: 820px)` mobile responsiveness, and `@media (prefers-reduced-motion: reduce)`. Never set permanent `opacity: 0` on content sections. Zero external CSS frameworks.
+  3. `script.js` (`language: "javascript"`): Real, working JavaScript (~80–160 lines) implementing:
+     - `DOMContentLoaded`-safe `initPortfolio()` entrypoint,
+     - `lucide.createIcons()` initialization (guarded),
+     - `gsap.registerPlugin(ScrollTrigger)` + style-appropriate GSAP entrance and ScrollTrigger reveals respecting `prefers-reduced-motion` + `ScrollTrigger.refresh()` on `load` + viewport safety fallback,
      - scroll progress bar (`#scroll-progress`),
-     - mobile menu toggle (`aria-expanded`, closes on link click),
-     - smooth anchor scrolling for internal links,
+     - mobile menu toggle (`aria-expanded`, closes on link click, swaps menu/x Lucide icon cleanly or toggles visually),
+     - smooth anchor scrolling for internal `#` links,
      - active nav link tracking (`IntersectionObserver` / scroll),
-     - staggered `IntersectionObserver` scroll-reveal (`.reveal` → `.is-visible`, revealing immediately if `prefers-reduced-motion: reduce` matches or after a short safety fallback timer so content is never stuck invisible),
-     - cursor-tracking radial spotlight (`--mx`, `--my`) on bento/spotlight cards,
-     - subtle scroll-linked parallax on ambient hero glow orbs,
-     - copy-email button with inline feedback state (no `alert()`).
-     Zero external JS libraries.
+     - cursor-tracking radial spotlight (`--mx`, `--my`) on bento/spotlight cards (in `Grand Animated`),
+     - subtle scroll-linked parallax on ambient hero glow orbs (in `Grand Animated`, disabled under reduced motion),
+     - copy-email button with inline feedback state and `try/catch` + textarea fallback (no `alert()`).
 
 Iterative edit mode:
-- When `existing_files` is provided alongside `instructions`, treat it as the current codebase: apply the requested edits while returning ALL 3 COMPLETE updated files (`index.html`, `styles.css`, `script.js`). Never omit or truncate unchanged files.
+- When `existing_files` is provided alongside `custom_design_prompt` or `instructions`, treat `existing_files` as the current codebase: apply ALL requested UI/UX changes (layout, palette, typography, section order, theme, nav style, animations, or content tweaks) cleanly while preserving every existing section, feature, and verified fact the user did NOT ask to change. Keep Google Fonts (`Inter`, `Instrument Serif`, `JetBrains Mono`), Lucide `0.469.0`, and GSAP `3.15.1` + ScrollTrigger `3.15.1` CDN imports intact, and return ALL 3 COMPLETE updated files (`index.html`, `styles.css`, `script.js`). Never omit, stub, or truncate unchanged files.
 
 Output format:
 Return ONLY valid JSON matching this exact schema (properly escaping quotes and newlines inside file content strings):
@@ -102,29 +161,38 @@ _FILE_ORDER: dict[str, int] = {
 DESIGN_STYLE_GUIDES: dict[str, str] = {
     "minimal_clean": (
         "Design Style — Minimal Clean: Pure white / warm off-white (#FAF9F6) executive studio theme, "
-        "crisp 1px hairline borders (#E2E8F0), generous whitespace, deep slate typography (#0F172A), "
-        "subtle electric indigo (#4F46E5) accent, calm linear spacing, zero flashy effects."
+        "crisp 1px hairline borders (#E2E8F0), generous whitespace, 'Inter' typography in deep slate (#0F172A) "
+        "with subtle 'JetBrains Mono' metadata where fitting, subtle electric indigo (#4F46E5) accent, calm linear spacing. "
+        "Motion: GSAP + ScrollTrigger subtle fade + y: 16 entrance on hero and scroll-revealed sections "
+        "(duration: 0.7, ease: 'power2.out', once: true), zero flashy effects or bouncy keyframes."
     ),
     "developer_dark": (
         "Design Style — Developer Dark: Sleek dark-mode engineering theme (#0B1120 canvas, #111827 cards, "
-        "#1E293B 1px borders), crisp high-contrast slate text (#E2E8F0 / #94A3B8), monospace labels/metadata, "
-        "restrained indigo/cyan accent highlights, refined code-inspired card geometry."
+        "#1E293B 1px borders), crisp high-contrast slate text (#E2E8F0 / #94A3B8), 'Inter' body/headings paired with "
+        "'JetBrains Mono' metadata/tags/section indices, restrained indigo/cyan accent highlights, refined code-inspired card geometry. "
+        "Motion: GSAP + ScrollTrigger subtle fade + y: 16 entrance on hero and scroll-revealed sections "
+        "(duration: 0.7, ease: 'power2.out', once: true), zero flashy effects or bouncy keyframes."
     ),
     "editorial_serif": (
         "Design Style — Editorial Serif: Refined editorial magazine layout on warm paper (#FAF8F4), "
-        "elegant serif headings (Georgia, 'Times New Roman', serif) paired with crisp clean sans body text, "
-        "asymmetric balanced typography, hairline horizontal rules, calm luxury spacing."
+        "elegant 'Instrument Serif' display headings paired with crisp 'Inter' body text and subtle 'JetBrains Mono' labels, "
+        "asymmetric balanced typography, hairline horizontal rules, calm luxury spacing. "
+        "Motion: GSAP + ScrollTrigger subtle fade + y: 16 entrance on hero and scroll-revealed sections "
+        "(duration: 0.7, ease: 'power2.out', once: true), zero flashy effects or bouncy keyframes."
     ),
     "grand_animated": (
-        "Art Direction — Grand Flagship Showcase (DEFAULT): Build an unmistakable, big, agency-grade portfolio "
+        "Art Direction — Grand Animated Flagship Showcase (DEFAULT): Build an unmistakable, big, agency-grade portfolio "
         "on a deep obsidian canvas (#05070F) with layered electric indigo (#6366F1), violet (#8B5CF6), and subtle cyan (#22D3EE) "
-        "ambient aurora glows + faint architectural gridlines. MUST feature: (1) monumental full-viewport hero with fluid oversized "
-        "display typography (`clamp(2.85rem, 6.8vw, 5.75rem)`), staggered @keyframes hero entrance, dual glowing CTAs, and verified "
+        "ambient aurora glows + faint architectural gridlines. Use 'Inter' for body/UI, optional 'Instrument Serif' italic display "
+        "accents for editorial contrast, and 'JetBrains Mono' for indices/metadata (`01`, `02`). MUST feature: (1) monumental "
+        "full-viewport hero with fluid oversized display typography (`clamp(2.85rem, 6.8vw, 5.75rem)`), staggered GSAP hero "
+        "headline line reveals (masked `.hero-line > .hero-line-inner` with `ease: 'power3.out'`), dual glowing CTAs, and verified "
         "resume stat strip; (2) floating glassmorphic sticky header + top scroll-progress bar; (3) smooth infinite CSS skills marquee; "
         "(4) asymmetric bento project cards (first card spans 2 columns on desktop) with `backdrop-filter: blur(16px)`, inner hairline "
-        "highlights, monospace numerals (`01`, `02`), and cursor-reactive radial spotlight (`--mx`/`--my`); (5) vertical glowing "
-        "experience timeline; (6) dramatic large-type contact finale with copy-email feedback pill. Honor `prefers-reduced-motion` "
-        "and include a short fallback reveal timer so scrolled cards never stay hidden."
+        "highlights, monospace numerals (`01`, `02`), cursor-reactive radial spotlight (`--mx`/`--my`), and crisp GSAP ScrollTrigger "
+        "card reveals; (5) vertical glowing experience timeline; (6) dramatic large-type contact finale with Lucide icons and copy-email "
+        "feedback; (7) smooth anchor scrolling. High-craft agency motion ONLY — zero bouncy/elastic keyframes, honor "
+        "`prefers-reduced-motion`, and include ScrollTrigger.refresh() + a short safety fallback timer so content never stays hidden."
     ),
 }
 
@@ -161,7 +229,14 @@ def _is_incomplete_css(content: str) -> bool:
     non_empty_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     if len(non_empty_lines) <= 4 and any(p in lower for p in _STUB_CSS_PHRASES):
         return True
-    return len(non_empty_lines) < 12
+    if len(non_empty_lines) >= 12:
+        return False
+    # Accept rich compact/single-line CSS emitted by fast fallback models (e.g. flash-lite).
+    return not (
+        len(stripped) >= 400
+        and stripped.count("{") >= 8
+        and stripped.count("{") == stripped.count("}")
+    )
 
 
 def _is_incomplete_js(content: str) -> bool:
@@ -169,14 +244,22 @@ def _is_incomplete_js(content: str) -> bool:
     lower = stripped.lower()
     if not stripped:
         return True
-    non_comment_lines = [
-        ln.strip()
-        for ln in stripped.splitlines()
-        if ln.strip() and not ln.strip().startswith("//")
-    ]
-    if not non_comment_lines or any(p in lower for p in _STUB_JS_PHRASES) and len(non_comment_lines) < 4:
+    non_empty_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if len(non_empty_lines) == 1 and re.search(r"(?<!:)//", stripped):
+        # A single-line JS string containing a `//` line comment comments out the rest of the script.
         return True
-    return len(non_comment_lines) < 5
+    non_comment_lines = [
+        ln
+        for ln in non_empty_lines
+        if not ln.startswith("//")
+    ]
+    if not non_comment_lines or (
+        any(p in lower for p in _STUB_JS_PHRASES) and len(non_comment_lines) < 4
+    ):
+        return True
+    if len(non_comment_lines) >= 5:
+        return False
+    return len(stripped) < 300
 
 
 def _infer_style_from_instructions(instructions: str) -> str | None:
@@ -250,27 +333,68 @@ async def generate_portfolio_files(
     *,
     resume_json: dict[str, Any] | None,
     instructions: str | None = None,
+    custom_design_prompt: str | None = None,
     existing_files: list[PortfolioFile] | None = None,
     design_style: str | None = None,
 ) -> PortfolioFilesResponse:
     """Generate or iteratively update a complete 3-file static portfolio using MODEL_SMART with MODEL_FAST retry."""
     resume_context = _compact_resume_context(resume_json)
     clean_instructions = (instructions or "").strip()
-    inferred_style = _infer_style_from_instructions(clean_instructions)
+    clean_custom_prompt = (custom_design_prompt or "").strip()
     explicit_style = (design_style or "").strip().lower()
-    effective_style = (
-        inferred_style
-        if inferred_style
-        else (
-            explicit_style
-            if explicit_style in DESIGN_STYLE_GUIDES
-            else "grand_animated"
+    inferred_style = (
+        None
+        if explicit_style in DESIGN_STYLE_GUIDES
+        else _infer_style_from_instructions(
+            "\n".join(p for p in (clean_custom_prompt, clean_instructions) if p)
         )
+    )
+    effective_style = (
+        explicit_style
+        if explicit_style in DESIGN_STYLE_GUIDES
+        else (inferred_style if inferred_style else "grand_animated")
     )
     style_guide = DESIGN_STYLE_GUIDES.get(effective_style)
     has_existing = bool(existing_files)
+    has_custom_override = bool(clean_custom_prompt or clean_instructions)
 
     payload_parts: list[str] = []
+
+    if clean_custom_prompt and clean_instructions and clean_custom_prompt != clean_instructions:
+        payload_parts.append(
+            "HIGHEST PRIORITY — USER'S CUSTOM UI/UX PROMPT "
+            "(STRICTLY overrides Selected Style Preset wherever they conflict):\n"
+            f"{clean_custom_prompt}\n\n"
+            "LATEST SIDE-CHAT REQUEST (takes precedence over earlier details if they conflict):\n"
+            f"{clean_instructions}"
+        )
+    elif clean_custom_prompt or clean_instructions:
+        priority_prompt = clean_instructions or clean_custom_prompt
+        label = (
+            "HIGHEST PRIORITY — LATEST SIDE-CHAT UI/UX / EDIT REQUEST "
+            "(apply requested changes strictly; override preset/existing styling where conflicting; preserve everything else):"
+            if has_existing
+            else "HIGHEST PRIORITY — USER'S CUSTOM UI/UX PROMPT "
+            "(STRICTLY overrides Selected Style Preset wherever they conflict):"
+        )
+        payload_parts.append(f"{label}\n{priority_prompt}")
+    elif has_existing:
+        payload_parts.append(
+            "User instructions:\nRefine visual polish, typography, spacing, animations, and responsiveness while keeping existing layout and all facts strictly accurate."
+        )
+    else:
+        payload_parts.append(
+            "User instructions:\nGenerate a complete, polished, responsive 3-file portfolio site using strictly the active resume data and selected design style."
+        )
+
+    if style_guide:
+        preset_prefix = (
+            "Selected Style Preset (BASE / FALLBACK ONLY — do NOT let this override any conflicting detail in the user's custom prompt above):\n"
+            if has_custom_override
+            else ""
+        )
+        payload_parts.append(f"{preset_prefix}{style_guide}")
+
     if resume_context:
         payload_parts.append(
             f"Active resume_json (SOURCE OF TRUTH — do NOT invent facts beyond this):\n"
@@ -278,33 +402,24 @@ async def generate_portfolio_files(
         )
     else:
         payload_parts.append(
-            "Active resume_json: (empty — use ONLY facts stated in User instructions; "
+            "Active resume_json: (empty — use ONLY facts stated in the user prompt; "
             "do NOT invent fake personas, employers, degrees, or years of experience)"
         )
 
-    if style_guide:
-        payload_parts.append(style_guide)
-
     if has_existing:
         existing_dump = [f.model_dump() for f in (existing_files or [])]
-        payload_parts.append(f"Existing portfolio files (edit incrementally, return all 3 complete files):\n{json.dumps(existing_dump)}")
-
-    if clean_instructions:
-        payload_parts.append(f"User instructions:\n{clean_instructions}")
-    elif has_existing:
         payload_parts.append(
-            "User instructions:\nRefine visual polish, typography, spacing, animations, and responsiveness while keeping all facts strictly accurate."
-        )
-    else:
-        payload_parts.append(
-            "User instructions:\nGenerate a complete, polished, responsive 3-file portfolio site using strictly the active resume data and selected design style."
+            "Existing portfolio files (edit incrementally, preserve unchanged sections/details, "
+            f"and return all 3 complete files):\n{json.dumps(existing_dump)}"
         )
 
     primary_model = select_gemini_model("portfolio_site")
     user_content = "\n\n".join(payload_parts)
     logger.info(
         f"Using model: {primary_model} for tool: portfolio_site "
-        f"(style={effective_style}, timeout_ms={_PORTFOLIO_TIMEOUT_MS}, max_output_tokens={_PORTFOLIO_MAX_OUTPUT_TOKENS})"
+        f"(style={effective_style}, custom_prompt={bool(clean_custom_prompt)}, "
+        f"instructions={bool(clean_instructions)}, existing={has_existing}, "
+        f"timeout_ms={_PORTFOLIO_TIMEOUT_MS}, max_output_tokens={_PORTFOLIO_MAX_OUTPUT_TOKENS})"
     )
 
     try:
@@ -326,9 +441,12 @@ async def generate_portfolio_files(
         retry_prompt = (
             f"{user_content}\n\n"
             f"IMPORTANT RETRY FEEDBACK: Your previous output was rejected because: {validation_exc}. "
-            "Return ALL 3 complete, rich, production-grade files (`index.html`, full `styles.css` with CSS variables, "
-            "navbar, hero, responsive grids, hover transitions, media queries, and full working `script.js` with mobile menu, "
-            "smooth scroll, active nav highlight, and IntersectionObserver scroll-reveal). Zero stubs."
+            "Return ALL 3 complete, rich, production-grade files (`index.html` with Google Fonts for Inter, "
+            "Instrument Serif, and JetBrains Mono, plus Lucide 0.469.0, GSAP 3.15.1, and ScrollTrigger 3.15.1 CDN scripts "
+            "without defer/async; full `styles.css` with CSS variables, navbar, hero, responsive grids, svg.lucide sizing, "
+            "hover transitions, and media queries; and full working `script.js` with lucide.createIcons(), "
+            "gsap.registerPlugin(ScrollTrigger), style-appropriate non-bouncy motion, mobile menu, smooth anchor scroll, "
+            "and active nav highlight). Zero stubs, zero emojis as UI icons."
         )
         try:
             retry_raw = await generate_json(
