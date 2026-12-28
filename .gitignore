@@ -1,6 +1,8 @@
-# Environment
+# Environment & Secrets
 .env
 .env.*
+backend/.env
+frontend/.env
 !.env.example
 required_api.txt
 
@@ -10,13 +12,20 @@ backend/.venv/
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
 .pytest_cache/
 
 # Node / Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/dist-ssr/
 frontend/.vite/
+*.local
+*.log
 
 # OS / Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
 .DS_Store
 Thumbs.db
